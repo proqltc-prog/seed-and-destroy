@@ -1,0 +1,2174 @@
+// Drawing. Every function receives the 2D context, so tests can pass a
+// recording fake instead of a real canvas.
+import { W, H, GATE_W, MAX_HEARTS, PUFF_TIME, VERSION, BURST_TIME, WRECK_TIME, TIP_TIME, ZONE_FADE, GAME_NAME, EGG_R, AD_REWARD, AD_DAILY, CREDITS_PER_GATE, WEAPON_FX, POPUP_TIME, SPARK_TIME, FLASH_TIME, ZAP_TIME, SPLAT_TIME, COMIC_TIME, JELLY_TIME } from './config.js';
+import { adsShown, formatWait } from './ads.js';
+import { shakeOffset, streakBonus, floaterMood, showsHand } from './logic.js';
+import { showsOwnRow, leaderboardContentHeight, maxLeaderboardScroll, leaderboardViewHeight } from './leaderboard.js';
+import { isEquipped, equippedSkin } from './shop.js';
+import { t, formatNumber } from './i18n.js';
+
+const TAB_KEYS = { skins: 'tabSkins', boosts: 'tabBoosts', weapons: 'tabWeapons' };
+import {
+  START_STORE_BUTTON, STORE_BACK_BUTTON, storeTabs, storeRows,
+  NAME_FIELD, NAME_CONTINUE, languageButtons,
+  GEAR_BUTTON, settingsButtons, SETTINGS_TOP, SETTINGS_STEP, DELETE_CONFIRM, DELETE_CANCEL, AGE_YES, AGE_NO, CODE_FIELD, CODE_CONFIRM,
+  LEADERBOARD_BUTTON, AD_HOME_BUTTON, leaderboardTabs, listTop, LEADERBOARD_ROW_H, LEADERBOARD_LIST_BOTTOM, LEADERBOARD_GAP,
+  FRIEND_SHARE, FRIEND_FIELD, FRIEND_ADD, FRIEND_MESSAGE_Y, REVIVE_WATCH, REVIVE_SKIP,
+} from './ui.js';
+import { LANGUAGES } from './i18n.js';
+import { badNameChar, settingsKeys } from './onboarding.js';
+import { groupX, eggX } from './launch.js';
+import { muzzlePoint, targetPoint } from './weapons.js';
+import { drawIcon } from './icons.js';
+
+const FONT = '"Trebuchet MS", system-ui, sans-serif';
+
+// The zones of a run (ZR-114): colours of the water, the walls and the decor
+// behind everything. No names on screen. Zone 0 is the look from before.
+export const ZONE_LOOKS = [
+  { top: '#163a6b', bottom: '#0b1d3a', wall: '#e8708a', edge: '#b8445f', cilia: 1, wave: 5, decor: 'none' },
+  { top: '#2a2f6e', bottom: '#141640', wall: '#ef7fa0', edge: '#c04a6e', cilia: 1.8, wave: 5, decor: 'drops' },
+  { top: '#5a2b62', bottom: '#2a1236', wall: '#e85d86', edge: '#a8345a', cilia: 0.6, wave: 3, decor: 'cells' },
+  { top: '#3a1450', bottom: '#1a0828', wall: '#e0479a', edge: '#9c1f66', cilia: 2.4, wave: 9, decor: 'cilia' },
+  { top: '#7a3c5a', bottom: '#3a1a2c', wall: '#f0a3a0', edge: '#c97a6a', cilia: 1.2, wave: 5, decor: 'egg' },
+];
+
+// One colour between a and b ('#rrggbb'), k from 0 (a) to 1 (b).
+export function mixColor(a, b, k) {
+  const c = (hex, i) => parseInt(hex.slice(1 + i * 2, 3 + i * 2), 16);
+  return `rgb(${[0, 1, 2].map((i) => Math.round(c(a, i) + (c(b, i) - c(a, i)) * k)).join(', ')})`;
+}
+
+// Where the run is: the zone it came from, the zone it is in, and how far the
+// change is (0 to 1). Outside a run it is the first zone.
+export function zoneView(s) {
+  if (!['play', 'dead', 'revive'].includes(s.state)) return { from: 0, to: 0, k: 1 };
+  return { from: s.zoneFrom ?? 0, to: s.zone ?? 0, k: Math.min((s.zoneT ?? ZONE_FADE) / ZONE_FADE, 1) };
+}
+
+// The decor of a zone, drawn with alpha `a`; it drifts slowly, from the time.
+const DECOR = {
+  none() {},
+  drops(ctx, t) { // slime drops sinking slowly
+    ctx.fillStyle = 'rgba(200, 220, 255, 0.22)';
+    for (let i = 0; i < 9; i++) {
+      const x = ((i * 97 + 30 - t * 18) % (W + 40) + W + 40) % (W + 40) - 20;
+      const y = ((i * 173 + t * 22) % (H + 40)) - 20;
+      ctx.beginPath(); ctx.moveTo(x, y - 9); ctx.quadraticCurveTo(x + 6, y + 2, x, y + 6); ctx.quadraticCurveTo(x - 6, y + 2, x, y - 9); ctx.fill();
+    }
+  },
+  cells(ctx, t) { // big blurry cells deep in the water
+    for (let i = 0; i < 5; i++) {
+      const r = 40 + (i % 3) * 15;
+      const x = ((i * 131 + 60 - t * 10) % (W + 2 * r) + W + 2 * r) % (W + 2 * r) - r;
+      const y = 90 + i * 115;
+      ctx.fillStyle = 'rgba(255, 190, 220, 0.10)';
+      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = 'rgba(255, 190, 220, 0.12)';
+      ctx.beginPath(); ctx.arc(x + r * 0.2, y - r * 0.1, r * 0.3, 0, Math.PI * 2); ctx.fill();
+    }
+  },
+  cilia(ctx, t) { // long waving hairs along the top and the bottom
+    ctx.strokeStyle = 'rgba(230, 160, 255, 0.25)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let i = 0; i < 18; i++) {
+      const x = i * (W / 17);
+      const sway = Math.sin(t * 2 + i * 0.7) * 10;
+      ctx.moveTo(x, 0); ctx.quadraticCurveTo(x + sway, 20, x + sway * 1.6, 44 + (i % 3) * 8);
+      ctx.moveTo(x, H); ctx.quadraticCurveTo(x - sway, H - 20, x - sway * 1.6, H - 44 - (i % 3) * 8);
+    }
+    ctx.stroke();
+  },
+  egg(ctx, t) { // the egg, big and blurry in the distance, with glitters
+    const g = ctx.createRadialGradient(W - 30, H / 2, 20, W - 30, H / 2, 170);
+    g.addColorStop(0, 'rgba(255, 210, 225, 0.40)');
+    g.addColorStop(1, 'rgba(255, 210, 225, 0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+    for (let i = 0; i < 10; i++) {
+      const tw = Math.abs(Math.sin(t * 2 + i * 1.3));
+      ctx.fillStyle = `rgba(255, 236, 170, ${(0.15 + tw * 0.45).toFixed(3)})`;
+      ctx.beginPath(); ctx.arc((i * 71 + 20) % W, (i * 113 + 40) % H, 1.5 + tw * 1.5, 0, Math.PI * 2); ctx.fill();
+    }
+  },
+};
+
+export function drawDecor(ctx, zone, t, a) {
+  if (a <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = a;
+  DECOR[ZONE_LOOKS[zone].decor](ctx, t);
+  ctx.restore();
+}
+
+export function drawBackground(ctx, s) {
+  const { from, to, k } = zoneView(s);
+  const a = ZONE_LOOKS[from];
+  const b = ZONE_LOOKS[to];
+  const grd = ctx.createLinearGradient(0, 0, 0, H);
+  grd.addColorStop(0, k >= 1 ? b.top : mixColor(a.top, b.top, k));
+  grd.addColorStop(1, k >= 1 ? b.bottom : mixColor(a.bottom, b.bottom, k));
+  ctx.fillStyle = grd;
+  ctx.fillRect(0, 0, W, H);
+  if (k < 1) drawDecor(ctx, from, s.t, 1 - k);
+  drawDecor(ctx, to, s.t, k);
+  ctx.fillStyle = 'rgba(180, 215, 255, 0.18)';
+  for (const bub of s.bubbles) {
+    ctx.beginPath(); ctx.arc(bub.x, bub.y, bub.r, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+// How far the round cap of a wall bulges into the opening (ZR-119): more in
+// a zone with long hairs, waving with the zone's own speed.
+export function capBulge(t, wob, look, part) {
+  return 7 + look.cilia * 2.5 + Math.sin(t * look.wave + wob + part * 2.1) * 2;
+}
+
+// One wall of a gate in cartoon sticker style (ZR-119): a thick dark outline,
+// a round bulging cap at the opening with two soft lumps, a darker shadow
+// band on the right and a rounded white shine. The fill colour comes in as
+// ctx.fillStyle and the shade (the zone's edge colour) as ctx.strokeStyle.
+// `squish` (0 when still) makes the cap bulge more while the wall wobbles.
+export function wall(ctx, t, x, y, h, isTop, wob, look = ZONE_LOOKS[0], squish = 0) {
+  const fill = ctx.fillStyle;
+  const shade = ctx.strokeStyle;
+  const edge = isTop ? y + h : y;
+  const far = isTop ? y : y + h;
+  const dir = isTop ? 1 : -1; // the cap bulges toward the opening
+  const lump = (part) => edge + dir * capBulge(t, wob, look, part) * (1 + squish * 3);
+  const outline = () => {
+    ctx.beginPath();
+    ctx.moveTo(x, far);
+    ctx.lineTo(x, edge);
+    ctx.quadraticCurveTo(x + GATE_W * 0.25, lump(0), x + GATE_W * 0.5, edge + dir * 3);
+    ctx.quadraticCurveTo(x + GATE_W * 0.75, lump(1), x + GATE_W, edge);
+    ctx.lineTo(x + GATE_W, far);
+    ctx.closePath();
+  };
+  outline();
+  ctx.fill();
+  ctx.save();
+  ctx.clip();
+  ctx.fillStyle = shade; // the shadow side
+  ctx.fillRect(x + GATE_W - 12, Math.min(far, edge) - 20, 12, Math.abs(edge - far) + 40);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.45)'; // the shine
+  const shine = Math.max(h - 18, 0);
+  ctx.beginPath();
+  ctx.roundRect(x + 9, isTop ? y - 4 : edge + 14, 7, shine + 4, 3.5);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(x + 12.5, edge - dir * 7, 2.5, 0, Math.PI * 2); // a gloss dot near the cap
+  ctx.fill();
+  ctx.restore();
+  outline();
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 3.5;
+  ctx.lineJoin = 'round';
+  ctx.stroke();
+  ctx.fillStyle = fill;
+  ctx.strokeStyle = shade;
+}
+
+// How a gate wobbles like jelly after a bump or a splat (ZR-119): a squish
+// that swings and dies out over JELLY_TIME.
+export function jellySquish(jelly) {
+  if (!(jelly > 0)) return 0;
+  return Math.sin((JELLY_TIME - jelly) * 28) * 0.14 * (jelly / JELLY_TIME);
+}
+
+// A gate in the look of the zone (ZR-114), in cartoon style (ZR-119). A
+// valve shows thick lips at its opening, so the player sees it breathe. A
+// gate that was just hit wobbles like jelly around its middle.
+export function drawGate(ctx, t, g, view = { from: 0, to: 0, k: 1 }) {
+  const top = g.cy - g.gap / 2;
+  const bot = g.cy + g.gap / 2;
+  const a = ZONE_LOOKS[view.from];
+  const b = ZONE_LOOKS[view.to];
+  const look = view.k >= 0.5 ? b : a;
+  const squish = jellySquish(g.jelly);
+  ctx.save();
+  if (squish) {
+    const mid = g.x + GATE_W / 2;
+    ctx.translate(mid, 0);
+    ctx.scale(1 + squish, 1);
+    ctx.translate(-mid, 0);
+  }
+  ctx.fillStyle = view.k >= 1 ? b.wall : mixColor(a.wall, b.wall, view.k);
+  ctx.strokeStyle = view.k >= 1 ? b.edge : mixColor(a.edge, b.edge, view.k);
+  wall(ctx, t, g.x, 0, top, true, g.wob, look, squish);
+  wall(ctx, t, g.x, bot, H - bot, false, g.wob, look, squish);
+  if (g.kind === 'valve') {
+    ctx.fillStyle = ctx.strokeStyle;
+    ctx.lineWidth = 3;
+    for (const y of [top, bot]) {
+      ctx.beginPath(); ctx.ellipse(g.x + GATE_W / 2, y, GATE_W / 2 + 4, 7, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = INK;
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+// Heart shape with its top centre at (x, y) and the given height.
+export function drawHeart(ctx, x, y, size, filled) {
+  const w = size / 2;
+  ctx.beginPath();
+  ctx.moveTo(x, y + size * 0.3);
+  ctx.bezierCurveTo(x, y, x - w, y, x - w, y + size * 0.3);
+  ctx.bezierCurveTo(x - w, y + size * 0.6, x, y + size * 0.8, x, y + size);
+  ctx.bezierCurveTo(x, y + size * 0.8, x + w, y + size * 0.6, x + w, y + size * 0.3);
+  ctx.bezierCurveTo(x + w, y, x, y, x, y + size * 0.3);
+  ctx.closePath();
+  if (filled) {
+    ctx.fillStyle = '#ff5c7a';
+    ctx.fill();
+  }
+  ctx.strokeStyle = '#ffd9e4';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+}
+
+// Remaining hearts in the top left; lost hearts are shown as outlines.
+export function drawHearts(ctx, hearts) {
+  for (let i = 0; i < MAX_HEARTS; i++) drawHeart(ctx, 26 + i * 28, 14, 20, i < hearts);
+}
+
+// A heart pickup with a soft pulsing glow.
+export function drawPickup(ctx, p, t) {
+  const glowR = p.r * (1.8 + Math.sin(t * 6) * 0.2);
+  const glow = ctx.createRadialGradient(p.x, p.y, p.r * 0.3, p.x, p.y, glowR);
+  glow.addColorStop(0, 'rgba(255, 92, 122, 0.55)');
+  glow.addColorStop(1, 'rgba(255, 92, 122, 0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(p.x, p.y, glowR, 0, Math.PI * 2); ctx.fill();
+  // Cartoon heart (ZR-122): it bobs a little, with a dark outline and a shine.
+  const y = p.y + Math.sin(t * 4) * 2;
+  drawHeart(ctx, p.x, y - p.r, p.r * 2, true);
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.75)';
+  ctx.beginPath(); ctx.ellipse(p.x - p.r * 0.45, y - p.r * 0.45, p.r * 0.22, p.r * 0.13, -0.6, 0, Math.PI * 2); ctx.fill();
+}
+
+// A rival sperm cell facing right, outlined like the player (ZR-120). Fat
+// ones look tired: a heavy eyelid and, now and then, a little puff of breath.
+export function drawRivalSperm(ctx, e) {
+  const fat = e.kind === 'fat';
+  ctx.save();
+  ctx.translate(e.x, e.y);
+  if (e.spin) ctx.rotate(e.spin); // spinning away after a push (ZR-110)
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  for (const [color, extra] of [[INK, 2], [fat ? '#cfd8ea' : '#b9c9e6', 0]]) { // the tail, outlined (ZR-120)
+    ctx.strokeStyle = color;
+    ctx.lineWidth = (fat ? 4 : 2.5) + extra;
+    ctx.beginPath();
+    ctx.moveTo(-e.r + 2, 0);
+    for (let i = 1; i <= 12; i++) {
+      ctx.lineTo(-e.r - i * (fat ? 3.4 : 2.6), Math.sin(e.tail - i * 0.6) * (i * (fat ? 0.45 : 0.5)));
+    }
+    ctx.stroke();
+  }
+  ctx.fillStyle = fat ? '#dfe6f5' : '#c9d6ee';
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, e.r * 1.2, e.r * 0.95, 0, 0, Math.PI * 2);
+  ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#0b1d3a';
+  ctx.beginPath(); ctx.arc(e.r * 0.45, -e.r * 0.2, fat ? 3 : 2, 0, Math.PI * 2); ctx.fill();
+  if (fat) {
+    // Heavy, tired eyelid
+    ctx.fillStyle = '#dfe6f5';
+    ctx.fillRect(e.r * 0.45 - 4, -e.r * 0.2 - 4, 8, 4);
+    // Cheeks
+    ctx.fillStyle = 'rgba(255, 150, 170, 0.35)';
+    ctx.beginPath(); ctx.arc(e.r * 0.2, e.r * 0.35, 3.5, 0, Math.PI * 2); ctx.fill();
+    if (e.puff > 0) drawPuff(ctx, e.r, e.puff / PUFF_TIME);
+  }
+  ctx.restore();
+}
+
+// A small cloud of breath in front of a tired fat cell; fades as it rises.
+export function drawPuff(ctx, r, life) {
+  const rise = (1 - life) * 12;
+  ctx.fillStyle = `rgba(230, 236, 248, ${(0.75 * life).toFixed(3)})`;
+  for (const [dx, dy, pr] of [[r * 1.4, -r * 0.6, 3], [r * 1.9, -r, 4], [r * 2.5, -r * 1.3, 3]]) {
+    ctx.beginPath(); ctx.arc(dx, dy - rise, pr, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+
+// A floater's face (ZR-111) in cartoon style (ZR-123), drawn around (0, 0) at
+// the size of a 14 px floater, scaled by `k`. Moods:
+// - 'calm': big googly eyes (white, a pupil looking toward the player, a
+//   highlight) and a smile, or grumpy brows and a frown for the fungus;
+// - 'scared': bigger eyes with tiny pupils, raised brows, an "O" mouth, a
+//   sweat drop, trembling;
+// - 'laugh': closed happy eyes and a big open mouth with a tongue, bobbing;
+// - 'dizzy': X eyes and a wavy mouth, for a destroyed floater.
+export function drawFloaterFace(ctx, mood, t, k = 1, grumpy = false) {
+  ctx.save();
+  if (mood === 'scared') ctx.translate(Math.sin(t * 70) * 0.6, 0);
+  if (mood === 'laugh') ctx.translate(0, Math.sin(t * 20) * 0.7);
+  ctx.scale(k, k);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = INK;
+  ctx.fillStyle = INK;
+  if (mood === 'dizzy') {
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    for (const cx of [-4.4, 4.4]) { ctx.moveTo(cx - 2.2, -4); ctx.lineTo(cx + 2.2, 0); ctx.moveTo(cx + 2.2, -4); ctx.lineTo(cx - 2.2, 0); }
+    ctx.moveTo(-4, 5); ctx.quadraticCurveTo(-2, 3, 0, 5); ctx.quadraticCurveTo(2, 7, 4, 5);
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+  if (mood === 'laugh') {
+    ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.arc(-4.4, -1, 2.6, Math.PI * 1.1, Math.PI * 1.9); ctx.stroke();
+    ctx.beginPath(); ctx.arc(4.4, -1, 2.6, Math.PI * 1.1, Math.PI * 1.9); ctx.stroke();
+    ctx.beginPath(); ctx.arc(0, 2.5, 4.2, 0, Math.PI); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#ff8fb1';
+    ctx.beginPath(); ctx.arc(0, 5.2, 2, Math.PI, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    return;
+  }
+  const scared = mood === 'scared';
+  const eye = scared ? 4.2 : 3.6;
+  for (const x of [-4.4, 4.4]) {
+    ctx.fillStyle = '#ffffff';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath(); ctx.arc(x, -2, eye, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = INK; // the pupil looks toward the player (to the left)
+    ctx.beginPath(); ctx.arc(x - 1.2 + Math.sin(t * 2) * 0.4, -1.6, scared ? 1 : 1.8, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath(); ctx.arc(x - 1.6, -2.4, 0.6, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  if (scared) {
+    ctx.moveTo(-8, -8.5); ctx.lineTo(-3, -8); ctx.moveTo(8, -8.5); ctx.lineTo(3, -8); // raised brows
+    ctx.stroke();
+    ctx.fillStyle = INK;
+    ctx.beginPath(); ctx.ellipse(0, 5, 1.8, 2.4, 0, 0, Math.PI * 2); ctx.fill(); // "O" mouth
+    ctx.fillStyle = '#8fdcff'; // a sweat drop
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(9, -9); ctx.quadraticCurveTo(12, -4, 9.5, -3); ctx.quadraticCurveTo(7, -4, 9, -9); ctx.fill(); ctx.stroke();
+  } else if (grumpy) {
+    ctx.moveTo(-8, -7.5); ctx.lineTo(-2, -5.2); ctx.moveTo(8, -7.5); ctx.lineTo(2, -5.2);
+    ctx.moveTo(-3, 5.5); ctx.quadraticCurveTo(0, 3.5, 3, 5.5);
+    ctx.stroke();
+  } else {
+    ctx.moveTo(-3, 3.6); ctx.quadraticCurveTo(0, 6.5, 3, 3.6);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// A white shine on a floater.
+export function floaterShine(ctx, x, y, rx, ry) {
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+  ctx.beginPath(); ctx.ellipse(x, y, rx, ry, -0.5, 0, Math.PI * 2); ctx.fill();
+}
+
+// A white blood cell (ZR-111, ZR-123): a wobbling blob with a dark outline,
+// pale nucleus spots, a shine and two little arms waving.
+export function drawWbc(ctx, e, t, mood = 'calm') {
+  const r = e.r;
+  ctx.save();
+  ctx.translate(e.x, e.y);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  for (const side of [-1, 1]) { // the arms, outlined, with round hands
+    ctx.save();
+    ctx.translate(side * r * 0.9, r * 0.1);
+    ctx.rotate(side * (0.4 + Math.sin(t * 6 + side) * 0.5));
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.quadraticCurveTo(side * 6, -2, side * 8, -7);
+    ctx.strokeStyle = INK; ctx.lineWidth = 4.5; ctx.stroke();
+    ctx.strokeStyle = '#f3eefc'; ctx.lineWidth = 2.5; ctx.stroke();
+    ctx.fillStyle = '#f3eefc'; ctx.strokeStyle = INK; ctx.lineWidth = 1.3;
+    ctx.beginPath(); ctx.arc(side * 8, -7.5, 2.4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.restore();
+  }
+  ctx.beginPath();
+  const n = 9;
+  for (let i = 0; i <= n; i++) {
+    const a = (i / n) * Math.PI * 2;
+    const rr = r * (1 + Math.sin(a * 3 + t * 3) * 0.08);
+    ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr);
+  }
+  ctx.closePath();
+  ctx.fillStyle = '#f3eefc'; ctx.fill();
+  ctx.strokeStyle = INK; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = 'rgba(176, 140, 230, 0.35)'; // nucleus
+  for (const [x, y, k] of [[-0.45, 0.45, 0.22], [0.5, 0.4, 0.2], [0.1, 0.62, 0.16]]) {
+    ctx.beginPath(); ctx.arc(x * r, y * r, k * r, 0, Math.PI * 2); ctx.fill();
+  }
+  floaterShine(ctx, -r * 0.45, -r * 0.6, r * 0.22, r * 0.1);
+  drawFloaterFace(ctx, mood, t, r / 14);
+  ctx.restore();
+}
+
+// The lumps of a fungus: [x, y, size] as parts of its radius.
+export const FUNGUS_LUMPS = [[0, 0, 0.75], [-0.6, -0.45, 0.5], [0.6, -0.45, 0.52], [-0.62, 0.45, 0.5], [0.6, 0.5, 0.5]];
+
+// A fungus (ZR-37, ZR-123): a green lumpy cluster in one outlined shape,
+// yellow spots, a shine, a grumpy face and spore puffs rising above it.
+export function drawFungus(ctx, e, t, mood = 'calm') {
+  const r = e.r;
+  ctx.save();
+  ctx.translate(e.x, e.y);
+  for (let i = 0; i < 3; i++) { // spores rising
+    const k = (t * 0.6 + i / 3) % 1;
+    ctx.fillStyle = `rgba(190, 240, 120, ${((1 - k) * 0.8).toFixed(3)})`;
+    ctx.strokeStyle = `rgba(42, 15, 51, ${((1 - k) * 0.8).toFixed(3)})`;
+    ctx.lineWidth = 0.8;
+    ctx.beginPath(); ctx.arc((i - 1) * 6 + Math.sin(t * 3 + i) * 2, -r - 2 - k * 14, 1.6 + k * 1.2, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  }
+  drawBlobs(ctx, FUNGUS_LUMPS.map(([x, y, k]) => [x * r, y * r, k * r, k * r]), '#8bd650', 2);
+  ctx.fillStyle = '#d7f56b'; // spots
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 1;
+  for (const [x, y, k] of [[-0.75, -0.6, 0.13], [0.8, 0.6, 0.12], [0.75, -0.7, 0.1], [-0.8, 0.65, 0.1]]) {
+    ctx.beginPath(); ctx.arc(x * r, y * r, k * r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  }
+  floaterShine(ctx, -r * 0.55, -r * 0.75, r * 0.18, r * 0.08);
+  drawFloaterFace(ctx, mood, t, r / 14, true);
+  ctx.restore();
+}
+
+// A pill (ZR-37, ZR-123): a pink and white capsule with a dark outline that
+// rocks gently, a plaster on its white half, a shine and a face on the pink
+// half.
+export function drawPill(ctx, e, t = 0, mood = 'calm') {
+  const len = e.r * 2.7;
+  const h = e.r * 1.35;
+  ctx.save();
+  ctx.translate(e.x, e.y);
+  ctx.rotate(Math.sin(e.phase) * 0.3);
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = INK;
+  ctx.fillStyle = '#ff6f9c';
+  ctx.beginPath(); ctx.roundRect(-len / 2, -h / 2, len / 2, h, [h / 2, 0, 0, h / 2]); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.roundRect(0, -h / 2, len / 2, h, [0, h / 2, h / 2, 0]); ctx.fill(); ctx.stroke();
+  ctx.save(); // the plaster
+  ctx.translate(len * 0.33, h * 0.05);
+  ctx.rotate(0.6);
+  ctx.fillStyle = '#f2c79a';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath(); ctx.roundRect(-6, -2.2, 12, 4.4, 2); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#d9a274';
+  for (const x of [-1.5, 1.5]) for (const y of [-0.8, 0.8]) { ctx.beginPath(); ctx.arc(x, y, 0.45, 0, Math.PI * 2); ctx.fill(); }
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+  ctx.lineWidth = 1.6;
+  ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-len / 2 + 5, -h / 2 + 3.5); ctx.lineTo(-3, -h / 2 + 3.5); ctx.stroke();
+  ctx.translate(-len * 0.2, 1);
+  drawFloaterFace(ctx, mood, t, e.r / 15);
+  ctx.restore();
+}
+
+// A bacterium (ZR-123, in place of the ring; the game kind stays 'ring'): a
+// purple jelly bean with a dark outline, a few darker dots, a shine and
+// little legs wiggling underneath.
+export function drawRing(ctx, e, t = 0, mood = 'calm') {
+  const r = e.r;
+  ctx.save();
+  ctx.translate(e.x, e.y);
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 1.3;
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 6; i++) { // the legs
+    const x = -r * 0.9 + i * r * 0.36;
+    ctx.beginPath(); ctx.moveTo(x, r * 0.55); ctx.quadraticCurveTo(x + Math.sin(t * 9 + i) * 3, r * 0.95, x - 1, r * 1.25); ctx.stroke();
+  }
+  ctx.fillStyle = '#c483ff';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.roundRect(-r * 1.2, -r * 0.65, r * 2.4, r * 1.3, r * 0.65); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = 'rgba(90, 30, 150, 0.3)';
+  for (const [x, y] of [[-0.8, 0.2], [0.8, -0.1], [0.55, 0.3]]) { ctx.beginPath(); ctx.arc(x * r, y * r, r * 0.12, 0, Math.PI * 2); ctx.fill(); }
+  floaterShine(ctx, -r * 0.7, -r * 0.35, r * 0.2, r * 0.08);
+  drawFloaterFace(ctx, mood, t, r / 15);
+  ctx.restore();
+}
+
+const DRAW_FLOATER = { wbc: drawWbc, fungus: drawFungus, pill: drawPill, ring: drawRing };
+
+export function drawEnemy(ctx, e, t, mood = 'calm') {
+  const drawFloater = DRAW_FLOATER[e.kind];
+  if (drawFloater) drawFloater(ctx, e, t, mood);
+  else drawRivalSperm(ctx, e);
+}
+
+// The egg (ZR-38): a soft glowing cell with a ring around it.
+export function drawEgg(ctx, x, y, t) {
+  const pulse = 1 + Math.sin(t * 3) * 0.03;
+  const r = EGG_R * pulse;
+  const glow = ctx.createRadialGradient(x, y, r * 0.6, x, y, r * 1.8);
+  glow.addColorStop(0, 'rgba(255, 196, 214, 0.55)');
+  glow.addColorStop(1, 'rgba(255, 196, 214, 0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(x, y, r * 1.8, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ffd9e4';
+  ctx.strokeStyle = '#ff9ebd';
+  ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = 'rgba(255, 158, 189, 0.55)';
+  ctx.beginPath(); ctx.arc(x - r * 0.2, y - r * 0.1, r * 0.35, 0, Math.PI * 2); ctx.fill();
+}
+
+// The start animation (ZR-38): the egg as the goal and the group the player
+// breaks out of. The player itself is drawn as usual.
+export function drawLaunch(ctx, s) {
+  const { t, group } = s.launch;
+  drawEgg(ctx, eggX(t), H / 2, s.t);
+  const x = groupX(t);
+  for (const g of group) drawRivalSperm(ctx, { ...g, x: x + g.dx, y: H / 2 + g.dy });
+}
+
+// Game over: the group overtakes, the fat one passes last, then the end screen.
+export function drawEnding(ctx, s) {
+  const e = s.ending;
+  for (const c of e.group) drawRivalSperm(ctx, c);
+  if (e.fat) drawRivalSperm(ctx, e.fat);
+  if (!e.done) return;
+  // A new player's first run ends with praise; the tap goes on to the age and
+  // name (ZR-112).
+  if (s.flow === 'first-run') {
+    const done = t(s.lang, 'firstRunDone');
+    text(ctx, done, 260, fitSize(ctx, done, 32), '#ffcc4d');
+    text(ctx, t(s.lang, 'firstRunGates', { n: s.score }), 300, 20);
+    text(ctx, t(s.lang, 'firstRunNext'), 380, 18, '#f4f7ff', 'normal');
+    return;
+  }
+  text(ctx, t(s.lang, 'noHearts'), 260, 32, '#ffcc4d');
+  text(ctx, t(s.lang, 'scoreLine', { score: s.score, best: s.best }), 300, 18);
+  text(ctx, t(s.lang, 'runCreditsTotal', { n: s.runCredits, total: formatNumber(s.lang, s.credits) }), 330, 16, '#ffcc4d', 'normal');
+  const retry = t(s.lang, 'retry');
+  text(ctx, retry, 380, fitSize(ctx, retry, 18), '#f4f7ff', 'normal');
+}
+
+// A purple ad button with a play icon, a label and a small second line
+// (ZR-14). `dim` shows it greyed out once today's ads are used.
+export function drawAdButton(ctx, r, label, sub, dim = false) {
+  const g = ctx.createLinearGradient(r.x, r.y, r.x, r.y + r.h);
+  g.addColorStop(0, '#b07cff');
+  g.addColorStop(1, '#7a4dff');
+  ctx.save();
+  ctx.globalAlpha = dim ? 0.45 : 1;
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.roundRect(r.x, r.y, r.w, r.h, 10); ctx.fill();
+  const cx = r.x + 22;
+  const cy = r.y + r.h / 2;
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.arc(cx, cy, 12, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#7a4dff';
+  ctx.beginPath(); ctx.moveTo(cx - 4, cy - 6); ctx.lineTo(cx + 7, cy); ctx.lineTo(cx - 4, cy + 6); ctx.closePath(); ctx.fill();
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = `bold 15px ${FONT}`;
+  ctx.fillText(label, r.x + 42, cy - 2);
+  // The second line shrinks to fit the button (long languages).
+  const room = r.w - 50;
+  ctx.font = `12px ${FONT}`;
+  const width = ctx.measureText(sub)?.width ?? 0;
+  if (width > room) ctx.font = `${Math.max(Math.floor((12 * room) / width), 9)}px ${FONT}`;
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.fillText(sub, r.x + 42, cy + 14);
+  ctx.restore();
+}
+
+// The ad button on the home screen: ads left today, the countdown to the
+// next video (ZR-67), or back tomorrow. Dimmed while it cannot be tapped.
+export function drawAdHome(ctx, s) {
+  if (!adsShown(s)) return;
+  const { left, status, wait } = s.ads;
+  const vars = { n: AD_REWARD, left, max: AD_DAILY };
+  const waiting = left > 0 && wait > 0;
+  let sub = t(s.lang, 'adHomeSub', vars);
+  if (status === 'loading') sub = t(s.lang, 'adLoading');
+  else if (left <= 0) sub = t(s.lang, 'adHomeDone', vars);
+  else if (waiting) sub = t(s.lang, 'adHomeWait', { time: formatWait(wait) });
+  drawAdButton(ctx, AD_HOME_BUTTON, t(s.lang, 'adHome', vars), sub, left <= 0 || waiting);
+}
+
+// The revive question (ZR-69): the run behind a dark veil, the countdown,
+// the video button (or "loading") and "No thanks".
+export function drawRevive(ctx, s) {
+  ctx.fillStyle = 'rgba(5, 12, 30, 0.65)';
+  ctx.fillRect(0, 0, W, H);
+  if (s.revive.status === 'ready') { // after the video (ZR-79)
+    const ready = t(s.lang, 'reviveReady');
+    text(ctx, ready, 300, fitSize(ctx, ready, 26), '#ffcc4d');
+    return;
+  }
+  text(ctx, t(s.lang, 'reviveTitle'), 200, 30, '#ffcc4d');
+  text(ctx, String(Math.ceil(s.revive.time)), 270, 48);
+  const label = s.revive.status === 'loading' ? t(s.lang, 'adLoading') : t(s.lang, 'reviveWatch');
+  drawButton(ctx, REVIVE_WATCH, label, '#ffcc4d', '#0b1d3a', fitSize(ctx, label, 17));
+  drawButton(ctx, REVIVE_SKIP, t(s.lang, 'reviveSkip'), 'rgba(255,255,255,0.14)', '#f4f7ff', 15);
+}
+
+// Box colours per kind (ZR-36): green for a boost, red for a weapon.
+export const BOX_STYLE = {
+  boost: { glow: 'rgba(94, 224, 138, 0.5)', glowEnd: 'rgba(94, 224, 138, 0)', fill: '#5ee08a', edge: '#1f9e55', icon: '#ffffff' },
+  weapon: { glow: 'rgba(255, 106, 77, 0.5)', glowEnd: 'rgba(255, 106, 77, 0)', fill: '#ff7a59', edge: '#c23b1d', icon: '#ffffff' },
+};
+export const RIBBON = '#ffe14d';
+
+// A mystery box as a cartoon gift box (ZR-36, ZR-122): it bounces and
+// squashes a little, with a soft glow, a dark outline, a darker lid, a
+// yellow ribbon with a bow and a shine. A boost box shows a white arrow up
+// (power-up), a weapon box a white crosshair, both outlined, so the kind is
+// clear at a glance, also without colour.
+export function drawBox(ctx, box, t) {
+  const style = BOX_STYLE[box.kind];
+  const hop = Math.abs(Math.sin(t * 4));
+  const pulse = 1 + Math.sin(t * 5) * 0.06;
+  const glow = ctx.createRadialGradient(box.x, box.y, box.r * 0.5, box.x, box.y, box.r * 2.2 * pulse);
+  glow.addColorStop(0, style.glow);
+  glow.addColorStop(1, style.glowEnd);
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(box.x, box.y, box.r * 2.2 * pulse, 0, Math.PI * 2); ctx.fill();
+  ctx.save();
+  ctx.translate(box.x, box.y + box.r - hop * 3);
+  ctx.scale(1 + (1 - hop) * 0.08, 1 - (1 - hop) * 0.08); // squash when it lands
+  ctx.translate(0, -box.r);
+  const s = box.r * 2;
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = INK;
+  ctx.lineJoin = 'round';
+  ctx.fillStyle = style.fill; // the box
+  ctx.beginPath(); ctx.roundRect(-s / 2, -s / 2 + 3, s, s - 3, 5); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = style.edge; // the lid
+  ctx.beginPath(); ctx.roundRect(-s / 2 - 2, -s / 2, s + 4, s * 0.3, 4); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = RIBBON; // the ribbon and the bow
+  ctx.lineWidth = 1.8;
+  ctx.beginPath(); ctx.rect(-s * 0.1, -s / 2, s * 0.2, s); ctx.fill(); ctx.stroke();
+  for (const side of [-1, 1]) {
+    ctx.beginPath(); ctx.ellipse(side * s * 0.17, -s / 2 - 3, s * 0.16, s * 0.1, side * 0.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  }
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.55)'; // a shine
+  ctx.beginPath(); ctx.roundRect(-s / 2 + 3, -s / 2 + s * 0.3 + 3, 3, s * 0.4, 1.5); ctx.fill();
+  const u = box.r * 0.5;
+  const cy = s * 0.12;
+  if (box.kind === 'boost') {
+    ctx.beginPath();
+    ctx.moveTo(0, cy - u);
+    ctx.lineTo(u, cy);
+    ctx.lineTo(u * 0.4, cy);
+    ctx.lineTo(u * 0.4, cy + u);
+    ctx.lineTo(-u * 0.4, cy + u);
+    ctx.lineTo(-u * 0.4, cy);
+    ctx.lineTo(-u, cy);
+    ctx.closePath();
+    ctx.fillStyle = style.icon;
+    ctx.lineWidth = 1.6;
+    ctx.fill(); ctx.stroke();
+  } else {
+    ctx.lineCap = 'round';
+    for (const [width, color] of [[5, INK], [2.4, style.icon]]) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.beginPath(); ctx.arc(0, cy, u * 0.75, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-u * 1.15, cy); ctx.lineTo(u * 1.15, cy);
+      ctx.moveTo(0, cy - u * 1.15); ctx.lineTo(0, cy + u * 1.15);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+export function drawBullets(ctx, bullets) {
+  for (const b of bullets) {
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.6)';
+    ctx.lineWidth = 1.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(b.x - b.r - 3, b.y - 1.5); ctx.lineTo(b.x - b.r - 10, b.y - 1.5);
+    ctx.moveTo(b.x - b.r - 5, b.y + 1.5); ctx.lineTo(b.x - b.r - 13, b.y + 1.5);
+    ctx.stroke();
+    ctx.fillStyle = '#ffe14d';
+    ctx.strokeStyle = INK;
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r + 1, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  }
+}
+
+// Toy rockets (ZR-120) pointing where they fly: a white body with a red nose,
+// big red fins, a little face and a flickering flame, all outlined.
+export function drawMissiles(ctx, missiles, t = 0) {
+  for (const m of missiles) {
+    // Pointing where it flies: the front of its wall (ZR-81, ZR-88).
+    const p = targetPoint(m);
+    ctx.save();
+    ctx.translate(m.x, m.y);
+    ctx.rotate(Math.atan2(p.y - m.y, p.x - m.x));
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = INK;
+    const flame = 6 + Math.sin(t * 50 + m.x) * 2;
+    ctx.fillStyle = '#ffb020'; // flame
+    ctx.beginPath(); ctx.moveTo(-9, -3); ctx.quadraticCurveTo(-9 - flame * 1.6, 0, -9, 3); ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#ff4d6d'; // fins
+    for (const side of [-1, 1]) {
+      ctx.beginPath(); ctx.moveTo(-9, side * 2); ctx.lineTo(-13, side * 9); ctx.lineTo(-6, side * 9); ctx.lineTo(-2, side * 2); ctx.closePath(); ctx.fill(); ctx.stroke();
+    }
+    ctx.fillStyle = '#f4f7ff'; // body
+    ctx.beginPath(); ctx.roundRect(-9, -4, 15, 8, 4); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#ff4d6d'; // nose
+    ctx.beginPath(); ctx.moveTo(5, -4); ctx.quadraticCurveTo(13, 0, 5, 4); ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = INK; // a determined little face
+    ctx.beginPath(); ctx.arc(1.5, -1.2, 0.9, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(-0.5, 1.6); ctx.lineTo(2.5, 1.6); ctx.stroke();
+    ctx.restore();
+  }
+}
+
+// Expanding, fading rings where something was destroyed.
+export function drawBursts(ctx, bursts) {
+  for (const b of bursts) {
+    const life = b.t / BURST_TIME;
+    if (b.big) { // a rocket's shockwave grows to its full radius (ZR-77)
+      ctx.strokeStyle = `rgba(255, 159, 67, ${life.toFixed(3)})`;
+      ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.arc(b.x, b.y, 10 + (1 - life) * WEAPON_FX['weapon-missile'].blast, 0, Math.PI * 2); ctx.stroke();
+      continue;
+    }
+    ctx.strokeStyle = `rgba(255, 224, 102, ${life.toFixed(3)})`;
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(b.x, b.y, 6 + (1 - life) * 26, 0, Math.PI * 2); ctx.stroke();
+  }
+}
+
+// A destroyed floater's animation (ZR-111, ZR-123), `a` going from 0 to 1
+// over WRECK_TIME: the white blood cell pops into outlined bubbles, the
+// fungus puffs into a spore cloud while its dizzy face spins up, the pill
+// snaps into its two outlined halves and the bacterium spins and shrinks
+// away.
+const WRECKS = {
+  wbc(ctx, w, a, t) {
+    ctx.fillStyle = '#f3eefc';
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 1.5;
+    for (let i = 0; i < 7; i++) {
+      const ang = (i / 7) * Math.PI * 2 + w.phase;
+      const d = w.r * (0.4 + a * 2.2);
+      ctx.beginPath(); ctx.arc(Math.cos(ang) * d, Math.sin(ang) * d, w.r * 0.35 * (1 - a * 0.6), 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
+    drawFloaterFace(ctx, 'dizzy', t, w.r / 14);
+  },
+  fungus(ctx, w, a, t) {
+    ctx.fillStyle = 'rgba(139, 214, 80, 0.5)';
+    for (const [dx, dy] of [[0, 0], [-0.8, -0.5], [0.8, -0.4], [-0.6, 0.6], [0.7, 0.6]]) {
+      ctx.beginPath(); ctx.arc(dx * w.r * (1 + a), dy * w.r * (1 + a), w.r * (0.6 + a * 1.2), 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.translate(0, -a * 30);
+    ctx.rotate(a * Math.PI * 4);
+    drawFloaterFace(ctx, 'dizzy', t);
+  },
+  pill(ctx, w, a) {
+    const len = w.r * 2.7;
+    const h = w.r * 1.35;
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = INK;
+    for (const [side, fill] of [[-1, '#ff6f9c'], [1, '#ffffff']]) {
+      ctx.save();
+      ctx.translate(side * a * 24, -a * 14 + a * a * 34);
+      ctx.rotate(w.phase * 0.5 + side * a * 6);
+      ctx.fillStyle = fill;
+      ctx.beginPath();
+      ctx.roundRect(side < 0 ? -len / 2 : 0, -h / 2, len / 2, h, side < 0 ? [h / 2, 0, 0, h / 2] : [0, h / 2, h / 2, 0]);
+      ctx.fill(); ctx.stroke();
+      ctx.restore();
+    }
+  },
+  ring(ctx, w, a, t) {
+    ctx.translate(0, -a * 20);
+    ctx.rotate(a * Math.PI * 3);
+    ctx.scale(1 - a, 1 - a);
+    ctx.fillStyle = '#c483ff';
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.roundRect(-w.r * 1.2, -w.r * 0.65, w.r * 2.4, w.r * 1.3, w.r * 0.65); ctx.fill(); ctx.stroke();
+    drawFloaterFace(ctx, 'dizzy', t, w.r / 15);
+  },
+};
+
+export function drawWrecks(ctx, wrecks, t) {
+  for (const w of wrecks) {
+    const a = 1 - w.t / WRECK_TIME;
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, (1 - a) * 2);
+    ctx.translate(w.x, w.y);
+    WRECKS[w.kind](ctx, w, a, t);
+    ctx.restore();
+  }
+}
+
+// Impact effects (ZR-73): white flashes that grow and fade, and sparks and
+// debris that fade as they fly.
+export function drawSparks(ctx, s) {
+  for (const f of s.flashes ?? []) {
+    const life = f.t / FLASH_TIME;
+    ctx.fillStyle = `rgba(255, 255, 255, ${(life * 0.9).toFixed(3)})`;
+    ctx.beginPath(); ctx.arc(f.x, f.y, f.r * (1.4 - life * 0.4), 0, Math.PI * 2); ctx.fill();
+  }
+  for (const p of s.sparks ?? []) {
+    ctx.globalAlpha = Math.min((p.t / SPARK_TIME) * 1.5, 1);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+  }
+  ctx.globalAlpha = 1;
+}
+
+// The jagged path of a lightning bolt through `points`: each part is split
+// in four with small sideways kinks that flicker with time (no randomness).
+export function boltPath(points, t) {
+  const path = [points[0]];
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1];
+    const b = points[i];
+    const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+    for (let k = 1; k <= 4; k++) {
+      const f = k / 4;
+      const kink = k === 4 ? 0 : Math.sin(t * 60 + i * 2.3 + k * 1.7) * 9;
+      path.push({ x: a.x + (b.x - a.x) * f - ((b.y - a.y) / len) * kink, y: a.y + (b.y - a.y) * f + ((b.x - a.x) / len) * kink });
+    }
+  }
+  return path;
+}
+
+// Chain-laser bolts (ZR-78, ZR-120): a dark outline, a bright pink layer and
+// a white-hot core along the jagged path, fading out.
+export function drawZaps(ctx, s) {
+  for (const z of s.zaps ?? []) {
+    const life = z.t / ZAP_TIME;
+    const path = boltPath(z.points, s.t);
+    // A thick cartoon beam (ZR-120): dark outline, pink, white-hot core.
+    for (const [width, color] of [[10, `rgba(42, 15, 51, ${(life * 0.9).toFixed(3)})`],
+      [6, `rgba(255, 95, 162, ${life.toFixed(3)})`], [2.5, `rgba(255, 255, 255, ${life.toFixed(3)})`]]) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      ctx.moveTo(path[0].x, path[0].y);
+      for (const p of path.slice(1)) ctx.lineTo(p.x, p.y);
+      ctx.stroke();
+    }
+  }
+}
+
+// "+5" / "+10" credits floating up where they were earned (ZR-64).
+export function drawPopups(ctx, popups) {
+  for (const p of popups ?? []) {
+    ctx.globalAlpha = Math.min(p.t / POPUP_TIME * 2, 1);
+    textAt(ctx, p.text, p.x, p.y, 14, '#ffcc4d', 'bold', 'center');
+  }
+  ctx.globalAlpha = 1;
+}
+
+// Cartoon effects (ZR-117): everything gets a thick dark comic outline.
+export const INK = '#2a0f33';
+
+// A spiky comic star around (0, 0) with a dark outline; every other spike
+// is a little shorter, so it looks hand drawn.
+export function drawComicStar(ctx, r, points, fill, line = 3) {
+  ctx.beginPath();
+  for (let i = 0; i < points * 2; i++) {
+    const a = (i / (points * 2)) * Math.PI * 2 - Math.PI / 2;
+    const rr = i % 2 ? r * 0.6 : r * (i % 4 === 0 ? 1 : 0.84);
+    ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr);
+  }
+  ctx.closePath();
+  ctx.fillStyle = fill;
+  ctx.fill();
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = line;
+  ctx.stroke();
+}
+
+// A comic goo cloud around (0, 0): overlapping drops in one outlined shape.
+export const GOO_DROPS = [[0, 0, 1], [-0.8, -0.25, 0.62], [0.82, -0.2, 0.6], [-0.45, 0.45, 0.55], [0.5, 0.42, 0.58], [0.05, -0.55, 0.5]];
+export function drawGooCloud(ctx, r, fill) {
+  drawBlobs(ctx, GOO_DROPS.map(([dx, dy, k]) => [dx * r, dy * r, k * r, k * r]), fill, 3);
+}
+
+// How big a comic word is `age` seconds after it appeared: it pops in, grows
+// past its size, settles and then wobbles a little.
+export function comicScale(age) {
+  if (age < 0.12) return 0.3 + (age / 0.12);
+  if (age < 0.24) return 1.3 - ((age - 0.12) / 0.12) * 0.3;
+  return 1 + Math.sin((age - 0.24) * 9) * 0.03;
+}
+
+// The look of each comic word: a yellow-orange explosion for "STRIKE!", a
+// light blue goo cloud for "SPLAT!".
+export const COMIC_STYLE = {
+  strike: {
+    key: 'comicStrike', fill: '#ffffff', shadow: '#d61f4a', size: 20,
+    back(ctx) { drawComicStar(ctx, 40, 12, '#ffe14d'); drawComicStar(ctx, 27, 12, '#ff7a1f'); },
+  },
+  splat: {
+    key: 'comicSplat', fill: '#ffffff', shadow: '#2a7fc0', size: 18,
+    back(ctx) { drawGooCloud(ctx, 20, '#8fdcff'); },
+  },
+  // Weapon words (ZR-118), each with its own colours.
+  pow: {
+    key: 'comicPow', fill: '#ffffff', shadow: '#b4135b', size: 21,
+    back(ctx) { drawComicStar(ctx, 36, 11, '#ffe14d'); drawComicStar(ctx, 24, 11, '#ff4d8d'); },
+  },
+  bam: {
+    key: 'comicBam', fill: '#ffffff', shadow: '#0b3d91', size: 21,
+    back(ctx) { drawComicStar(ctx, 36, 10, '#8fe8ff'); drawComicStar(ctx, 24, 10, '#2f80ff'); },
+  },
+  boom: {
+    key: 'comicBoom', fill: '#ffffff', shadow: '#b3261e', size: 21,
+    back(ctx) { drawComicStar(ctx, 40, 13, '#ffb020'); drawComicStar(ctx, 27, 13, '#ff4a1c'); },
+  },
+  kapow: {
+    key: 'comicKapow', fill: '#ffffff', shadow: '#5b1a9e', size: 19,
+    back(ctx) { drawComicStar(ctx, 42, 12, '#ffe14d'); drawComicStar(ctx, 28, 12, '#a855f7'); },
+  },
+  slash: {
+    key: 'comicSlash', fill: '#ffffff', shadow: '#1d4ed8', size: 20,
+    back(ctx) { drawSwoosh(ctx); },
+  },
+};
+
+// A sword swoosh behind SLASH! (ZR-118): a curved white streak with a dark
+// outline and a light blue edge, and two short speed lines.
+export function drawSwoosh(ctx) {
+  ctx.lineCap = 'round';
+  for (const [width, color] of [[24, INK], [17, '#ffffff'], [5, '#9fd8ff']]) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.beginPath(); ctx.moveTo(-52, 18); ctx.quadraticCurveTo(-4, -26, 52, -12); ctx.stroke();
+  }
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(-48, 34); ctx.lineTo(-28, 27); ctx.moveTo(36, 10); ctx.lineTo(56, 5); ctx.stroke();
+}
+
+// Comic words (ZR-117): a burst behind thick white letters with a dark
+// outline and a coloured shadow, popping in, tilted, rising and fading out.
+export function drawComics(ctx, s) {
+  for (const c of s.comics ?? []) {
+    const age = COMIC_TIME - c.t;
+    const style = COMIC_STYLE[c.word];
+    const word = t(s.lang, style.key);
+    const k = comicScale(age);
+    ctx.save();
+    ctx.globalAlpha = Math.min((c.t / COMIC_TIME) * 3, 1);
+    ctx.translate(c.x, c.y - age * 16);
+    ctx.rotate(c.tilt);
+    ctx.scale(k, k);
+    style.back(ctx);
+    ctx.font = `900 ${style.size}px ${FONT}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    ctx.fillStyle = style.shadow;
+    ctx.fillText(word, 2, 3);
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 6;
+    ctx.strokeText(word, 0, 0);
+    ctx.fillStyle = style.fill;
+    ctx.fillText(word, 0, 0);
+    ctx.restore();
+  }
+}
+
+// Turns the drawing so the wall a rival is stuck to lies at +x (ZR-117).
+export const SPLAT_TURN = {
+  left: (ctx) => {},
+  right: (ctx) => ctx.scale(-1, 1),
+  top: (ctx) => ctx.rotate(-Math.PI / 2),
+  bottom: (ctx) => ctx.rotate(Math.PI / 2),
+};
+
+// Goo shapes in one outlined silhouette: the dark shapes a little bigger
+// behind the light ones. A shape is [x, y, rx, ry].
+export function drawBlobs(ctx, shapes, fill, line) {
+  for (const [color, extra] of [[INK, line], [fill, 0]]) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    for (const [x, y, rx, ry] of shapes) {
+      ctx.moveTo(x + rx + extra, y);
+      ctx.ellipse(x, y, rx + extra, ry + extra, 0, 0, Math.PI * 2);
+    }
+    ctx.fill();
+  }
+}
+
+// The splash on a wall at (x, 0) (ZR-117): a classic cartoon splat, a blob
+// with bulging lobes of different lengths, stretched along the wall, and a
+// few loose drops beyond the longest lobes. `grow` goes from 0.4 to 1 as the
+// splash spreads.
+export const SPLAT_LOBES = [1, 1.55, 1.1, 1.8, 1, 1.45, 1.2, 1.7, 1.05, 1.5];
+export function drawSplash(ctx, x, R, grow) {
+  const n = SPLAT_LOBES.length;
+  const step = (Math.PI * 2) / n;
+  const at = (a, rr) => [x + Math.cos(a) * rr * grow, Math.sin(a) * rr * grow * 1.35];
+  ctx.fillStyle = '#bfe9ff';
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 1.6;
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  ctx.moveTo(...at(0, R * 0.8));
+  for (let i = 0; i < n; i++) {
+    const tip = at(i * step + step / 2, R * SPLAT_LOBES[i] * 1.2);
+    ctx.quadraticCurveTo(...tip, ...at((i + 1) * step, R * 0.8));
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  for (const i of [1, 3, 7]) { // loose drops beyond the longest lobes
+    ctx.beginPath();
+    ctx.arc(...at(i * step + step / 2, R * SPLAT_LOBES[i] * 1.45), 1.8 + (i % 3) * 0.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+}
+export const SPLAT_SIZE = 1.5; // a splatted rival spreads out bigger than it was
+
+// A thin rival splatted against a wall (ZR-117): a goo splash with flying
+// drops on the wall, the rival flat as a pancake (jiggling at first) with a
+// limp tail and dizzy X eyes, little stars circling above it and, on a side
+// wall, a drip running down. It fades out at the end.
+export function drawSplat(ctx, e, time) {
+  const sp = e.splat;
+  const age = SPLAT_TIME - sp.t;
+  const r = e.r;
+  const grow = Math.min(1, 0.4 + age * 6); // the splash spreads out fast
+  const wob = 1 + Math.sin(age * 32) * 0.3 * Math.max(0, 1 - age * 3);
+  const face = r * 0.5; // where the wall is
+  ctx.save();
+  ctx.globalAlpha = Math.min((sp.t / SPLAT_TIME) * 4, 1);
+  ctx.translate(e.x, e.y);
+  ctx.scale(SPLAT_SIZE, SPLAT_SIZE);
+  ctx.save();
+  SPLAT_TURN[sp.face](ctx);
+  if (sp.face === 'left' || sp.face === 'right') { // a drip running down the wall
+    ctx.fillStyle = '#bfe9ff';
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.roundRect(face - 3.5, r, 5, r * 0.6 + age * 22, 2.5); ctx.fill(); ctx.stroke();
+  }
+  drawSplash(ctx, face, r * 1.1, grow);
+  ctx.strokeStyle = '#b9c9e6'; // the limp tail
+  ctx.lineWidth = 2.5;
+  ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-r * 0.3, r * 0.9); ctx.quadraticCurveTo(-r * 1.4, r * 1.6 + Math.sin(time * 6) * 2, -r * 1.1, r * 2.6); ctx.stroke();
+  ctx.fillStyle = '#c9d6ee'; // flat as a pancake
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.ellipse(0, 0, (r * 0.45) / wob, r * 1.45 * wob, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.restore();
+  drawFloaterFace(ctx, 'dizzy', time, 0.55);
+  for (let i = 0; i < 3; i++) { // little stars circling above it
+    const a = time * 7 + i * ((Math.PI * 2) / 3);
+    ctx.save();
+    ctx.translate(Math.cos(a) * 11, -r * 2 + Math.sin(a) * 3.5);
+    drawComicStar(ctx, 4.5, 5, '#ffe14d', 1.2);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+// The active shield (ZR-122): a cartoon soap bubble around the cell that
+// wobbles, with a dark outline, a cyan inner ring, a big white shine and two
+// little sparkles circling. In its last second it blinks.
+export const SHIELD_BLINK = 1;
+export function drawShield(ctx, cell, t, time) {
+  if (time < SHIELD_BLINK && Math.floor(time * 10) % 2 === 1) return;
+  const wob = Math.sin(t * 6) * 1.5;
+  const rx = cell.r * 2 + wob;
+  const ry = cell.r * 2 - wob;
+  ctx.save();
+  ctx.translate(cell.x, cell.y);
+  ctx.fillStyle = 'rgba(126, 224, 255, 0.2)';
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.strokeStyle = '#7ee0ff';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.ellipse(0, 0, rx - 2.5, ry - 2.5, 0, 0, Math.PI * 2); ctx.stroke();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)'; // the shine
+  ctx.lineWidth = 3;
+  ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.ellipse(0, 0, rx * 0.72, ry * 0.72, 0, Math.PI * 1.08, Math.PI * 1.42); ctx.stroke();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.arc(-rx * 0.3, -ry * 0.62, 1.8, 0, Math.PI * 2); ctx.fill();
+  for (let i = 0; i < 2; i++) { // sparkles
+    const a = t * 3 + i * Math.PI;
+    ctx.save();
+    ctx.translate(Math.cos(a) * rx, Math.sin(a) * ry);
+    drawComicStar(ctx, 3.5, 4, '#ffffff', 1);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+// The double score boost running (ZR-122): a yellow comic star badge "x2"
+// bobbing above the cell.
+export function drawDoubleBadge(ctx, s) {
+  const { cell } = s;
+  ctx.save();
+  ctx.translate(cell.x + 14, cell.y - cell.r - 14 + Math.sin(s.t * 5) * 2);
+  ctx.rotate(-0.15);
+  drawComicStar(ctx, 11, 8, '#ffe14d', 1.6);
+  const word = t(s.lang, 'doubleBadge');
+  ctx.font = `900 10px ${FONT}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 3;
+  ctx.strokeText(word, 0, 0.5);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(word, 0, 0.5);
+  ctx.restore();
+}
+
+// Effects around the cell: shield bubble and laser beams.
+export function drawCellEffects(ctx, s) {
+  const { cell } = s;
+  if (s.shieldTime > 0) drawShield(ctx, cell, s.t, s.shieldTime);
+  if (s.doubleTime > 0) drawDoubleBadge(ctx, s);
+  if (s.weapon?.kind === 'laser' && s.weapon.charge > 0) {
+    // Charging (ZR-71): a thin beam builds up straight ahead.
+    const power = 1 - s.weapon.charge / WEAPON_FX[s.weapon.id].charge;
+    const tip = muzzlePoint(cell, 'weapon-laser'); // from the laser gun (ZR-72)
+    const end = tip.x + power * (W - tip.x);
+    // A glowing beam with a hot core builds up (ZR-78: more intense).
+    for (const [width, color] of [[6 + power * 6, `rgba(255, 80, 140, ${(0.15 + power * 0.25).toFixed(3)})`],
+      [1 + power * 2, `rgba(255, 80, 140, ${(0.2 + power * 0.6).toFixed(3)})`]]) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.beginPath(); ctx.moveTo(tip.x, tip.y); ctx.lineTo(end, tip.y); ctx.stroke();
+    }
+  } else if (s.weapon?.kind === 'laser') {
+    // Ready to zap: a hot pink glow at the tip of the laser gun (ZR-78).
+    const tip = muzzlePoint(cell, 'weapon-laser');
+    const pulse = 0.6 + 0.4 * Math.sin(s.t * 20);
+    ctx.fillStyle = `rgba(255, 80, 140, ${(0.35 * pulse).toFixed(3)})`;
+    ctx.beginPath(); ctx.arc(tip.x, tip.y, 10, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+// How long the muzzle flash shows after a shot (seconds).
+export const MUZZLE_TIME = 0.08;
+
+// True right after a shot of a gun, while its muzzle flash shows.
+export function justFired(weapon) {
+  return weapon.cooldown > WEAPON_FX[weapon.id].fireEvery - MUZZLE_TIME;
+}
+
+// A toy part (ZR-120): a rounded box in a bright colour with a dark outline.
+export function toyPart(ctx, x, y, w, h, r, color, line = 1.8) {
+  ctx.fillStyle = color;
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill();
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = line;
+  ctx.stroke();
+}
+
+// A white shine line along the top of a toy part.
+export function toyShine(ctx, x, y, w) {
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
+  ctx.lineWidth = 1.2;
+  ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + w, y); ctx.stroke();
+}
+
+// A comic star flash pointing right from (x, y), only right after a shot
+// (ZR-120).
+export function drawMuzzleFlash(ctx, weapon, x, y) {
+  if (!justFired(weapon)) return;
+  ctx.save();
+  ctx.translate(x + 6, y);
+  drawComicStar(ctx, 8, 6, '#ffe14d', 1.5);
+  ctx.restore();
+}
+
+// A toy pump shotgun held in front of the cell (ZR-54, ZR-120): purple
+// barrel, darker magazine tube, a yellow pump and an orange wooden stock.
+export function drawShotgun(ctx, cell, weapon) {
+  const x = cell.x + cell.r - 4;
+  const y = cell.y + 6;
+  ctx.fillStyle = '#e8892e'; // stock
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 1.8;
+  ctx.lineJoin = 'round';
+  ctx.beginPath(); ctx.moveTo(x - 10, y - 2); ctx.lineTo(x + 2, y - 3); ctx.lineTo(x + 2, y + 3); ctx.lineTo(x - 12, y + 7); ctx.closePath(); ctx.fill(); ctx.stroke();
+  toyPart(ctx, x + 4, y, 18, 4, 2, '#5a3fd6'); // magazine tube
+  toyPart(ctx, x, y - 5, 26, 5, 2.5, '#7b61ff'); // barrel
+  toyPart(ctx, x + 9, y - 1, 10, 6, 3, '#ffd23f'); // pump
+  toyShine(ctx, x + 2, y - 3.8, 20);
+  const muzzle = muzzlePoint(cell, 'weapon-standard'); // where the pellets leave (ZR-72)
+  drawMuzzleFlash(ctx, weapon, muzzle.x, muzzle.y);
+}
+
+// A toy pistol (ZR-57, ZR-120): orange grip, blue slide, yellow tip.
+export function drawPistol(ctx, cell, weapon) {
+  const x = cell.x + cell.r - 2;
+  const y = cell.y + 5;
+  toyPart(ctx, x, y, 5, 8, 2, '#ff8a3d'); // grip
+  toyPart(ctx, x, y - 5, 15, 6, 3, '#4dabff'); // slide
+  toyPart(ctx, x + 13, y - 4.5, 3.5, 5, 1.5, '#ffd23f'); // tip
+  toyShine(ctx, x + 2, y - 3.6, 9);
+  const muzzle = muzzlePoint(cell, 'weapon-handgun'); // where the bullets leave (ZR-72)
+  drawMuzzleFlash(ctx, weapon, muzzle.x, muzzle.y);
+}
+
+// A toy minigun (ZR-57, ZR-120): a red body, three teal barrels with a
+// shine that turns from barrel to barrel, and a yellow front ring.
+export function drawMinigun(ctx, cell, weapon, t) {
+  const x = cell.x + cell.r - 6;
+  const y = cell.y + 6;
+  toyPart(ctx, x - 1, y - 6, 12, 12, 3.5, '#ff4d6d'); // body
+  for (let i = 0; i < 3; i++) toyPart(ctx, x + 10, y - 5.5 + i * 3.7, 17, 3.3, 1.6, '#2fd3b1', 1.2); // barrels
+  toyPart(ctx, x + 25, y - 6.5, 3.5, 13, 1.7, '#ffd23f', 1.5); // front ring
+  toyShine(ctx, x + 11, y - 4.6 + (Math.floor(t * 30) % 3) * 3.7, 13); // the shine turns
+  const muzzle = muzzlePoint(cell, 'weapon-minigun'); // where the bullets leave (ZR-72)
+  drawMuzzleFlash(ctx, weapon, muzzle.x, muzzle.y);
+}
+
+// A toy rocket launcher on the cell's shoulder (ZR-57, ZR-120): a green tube
+// with a white stripe, a yellow back ring and a red rocket nose peeking out.
+export function drawLauncher(ctx, cell) {
+  const x = cell.x - 10;
+  const y = cell.y - cell.r - 2;
+  ctx.fillStyle = '#ff4d6d'; // rocket nose
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 1.8;
+  ctx.beginPath(); ctx.moveTo(x + 28, y - 4); ctx.quadraticCurveTo(x + 39, y - 0.5, x + 28, y + 3); ctx.closePath(); ctx.fill(); ctx.stroke();
+  toyPart(ctx, x, y - 5, 30, 9, 4.5, '#3ddc84'); // tube
+  toyPart(ctx, x + 12, y - 5, 4, 9, 1, '#ffffff', 1.2); // stripe
+  toyPart(ctx, x - 3, y - 6.5, 4.5, 12, 2, '#ffd23f'); // back ring
+  toyShine(ctx, x + 3, y - 2.8, 7);
+}
+
+// A toy ray gun (ZR-57, ZR-120): a white body, a pink grip and a pink dish
+// with a pulsing glow, bigger while charging (ZR-71).
+export function drawLaserGun(ctx, cell, t, charge = 0) {
+  const x = cell.x + cell.r - 3;
+  const y = cell.y + 5;
+  toyPart(ctx, x + 2, y + 1, 5, 7, 2, '#ff7ab6'); // grip
+  toyPart(ctx, x, y - 5, 16, 7, 3.5, '#f4f7ff'); // body
+  toyPart(ctx, x + 5, y - 6, 2.5, 9, 1.2, '#a855f7', 1.2); // a ring around the body
+  toyShine(ctx, x + 9, y - 3.4, 5);
+  const glow = 0.5 + 0.5 * Math.sin(t * 12);
+  ctx.fillStyle = `rgba(255, 80, 140, ${glow.toFixed(3)})`;
+  ctx.beginPath(); ctx.arc(x + 20, y - 1.5, 4 + charge * 8, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ff4d9d'; // the dish
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.ellipse(x + 17, y - 1.5, 2.2, 4.5, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+}
+
+// The sword's angle: it swings up and down in front of the cell (ZR-53).
+export const SWORD_SWING = 0.7; // radians up and down
+export function swordAngle(t) {
+  return Math.sin(t * 12) * SWORD_SWING;
+}
+
+// A toy sword held at the front of the cell (ZR-53, ZR-120): blue grip, a
+// yellow pommel and crossguard and a wide, pointed light blade with a shine,
+// all outlined.
+export function drawSword(ctx, cell, t) {
+  ctx.save();
+  ctx.translate(cell.x + cell.r + 4, cell.y + 3);
+  ctx.rotate(swordAngle(t));
+  toyPart(ctx, -9, -2.5, 9, 5, 2, '#4dabff'); // grip
+  ctx.fillStyle = '#ffd23f'; // pommel
+  ctx.beginPath(); ctx.arc(-10.5, 0, 3, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#e8f4ff'; // blade
+  ctx.lineJoin = 'round';
+  ctx.beginPath(); ctx.moveTo(3, -4); ctx.lineTo(40, -4); ctx.lineTo(48, 0); ctx.lineTo(40, 4); ctx.lineTo(3, 4); ctx.closePath(); ctx.fill(); ctx.stroke();
+  toyShine(ctx, 6, -1.5, 32);
+  toyPart(ctx, -1, -8, 4, 16, 2, '#ffd23f'); // crossguard
+  ctx.restore();
+}
+
+// The small weapon the cell holds while a weapon runs (ZR-53, ZR-54, ZR-57).
+export const HELD_WEAPONS = {
+  'weapon-sword': (ctx, s) => drawSword(ctx, s.cell, s.t),
+  'weapon-handgun': (ctx, s) => drawPistol(ctx, s.cell, s.weapon),
+  'weapon-standard': (ctx, s) => drawShotgun(ctx, s.cell, s.weapon),
+  'weapon-minigun': (ctx, s) => drawMinigun(ctx, s.cell, s.weapon, s.t),
+  'weapon-missile': (ctx, s) => drawLauncher(ctx, s.cell),
+  'weapon-laser': (ctx, s) => drawLaserGun(ctx, s.cell, s.t, s.weapon.charge),
+};
+
+// The weapon the cell holds, drawn in front of it.
+export function drawHeldWeapon(ctx, s) {
+  if (s.weapon) HELD_WEAPONS[s.weapon.id](ctx, s);
+}
+
+// What is running, with seconds left, under the hearts.
+export function effectLabels(s) {
+  const labels = [];
+  const label = (key, time) => t(s.lang, 'effect', { name: t(s.lang, key), n: Math.ceil(time) });
+  if (s.weapon) labels.push(label(s.weapon.id, s.weapon.time));
+  if (s.shieldTime > 0) labels.push(label('boost-shield', s.shieldTime));
+  if (s.doubleTime > 0) labels.push(label('boost-double-short', s.doubleTime));
+  return labels;
+}
+
+export function drawEffectLabels(ctx, s) {
+  const labels = effectLabels(s);
+  labels.forEach((label, i) => textAt(ctx, label, 14, 56 + i * 18, 13, '#ffe066', 'bold', 'left'));
+  if (s.weapon?.kind === 'missile') drawRocketIcons(ctx, s.weapon.rockets, 56 + labels.length * 18 - 6);
+}
+
+// The rockets left (ZR-77): small white rockets with a red tip in a row.
+export function drawRocketIcons(ctx, rockets, y) {
+  for (let i = 0; i < rockets; i++) {
+    const x = 16 + i * 16;
+    ctx.fillStyle = '#e8eef9';
+    ctx.fillRect(x, y - 2, 9, 4);
+    ctx.fillStyle = '#ff5a5a';
+    ctx.beginPath(); ctx.moveTo(x + 9, y - 2); ctx.lineTo(x + 13, y); ctx.lineTo(x + 9, y + 2); ctx.closePath(); ctx.fill();
+  }
+}
+
+// The cell blinks while it is invulnerable after a hit.
+export function cellVisible(invulnerable) {
+  return invulnerable <= 0 || Math.floor(invulnerable * 10) % 2 === 0;
+}
+
+export function cellTilt(state, vy) {
+  return state === 'start' ? 0 : Math.max(-0.5, Math.min(vy / 700, 0.9));
+}
+
+// The player cell in cartoon style (ZR-120): an outlined tail and head in the
+// skin's colours, a shine on the head, a big eye with a white highlight and
+// a little blush.
+export function drawCell(ctx, s) {
+  const { cell } = s;
+  const skin = equippedSkin(s);
+  ctx.save();
+  ctx.translate(cell.x, cell.y);
+  ctx.rotate(cellTilt(s.state, cell.vy));
+  const tail = [];
+  for (let i = 1; i <= 14; i++) tail.push([-cell.r - i * 3.2, Math.sin(cell.phase - i * 0.6) * (i * 0.55)]);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  for (const [color, extra] of [[INK, 2.5], [skin.tail, 0]]) { // the tail, outlined
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3.5 + extra;
+    ctx.beginPath();
+    ctx.moveTo(-cell.r + 2, 0);
+    for (const [x, y] of tail) ctx.lineTo(x, y);
+    ctx.stroke();
+  }
+  ctx.fillStyle = skin.head; // head
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, cell.r * 1.15, cell.r * 0.85, 0, 0, Math.PI * 2);
+  ctx.fill(); ctx.stroke();
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.7)'; // shine
+  ctx.beginPath(); ctx.ellipse(-cell.r * 0.35, -cell.r * 0.45, cell.r * 0.32, cell.r * 0.14, -0.3, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(255, 120, 160, 0.35)'; // blush
+  ctx.beginPath(); ctx.ellipse(cell.r * 0.2, cell.r * 0.42, 3, 1.8, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ffffff'; // eye
+  ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(cell.r * 0.45, -cell.r * 0.18, 4.4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = INK;
+  ctx.beginPath(); ctx.arc(cell.r * 0.45 + 1.2, -cell.r * 0.18, 2.4, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.arc(cell.r * 0.45 + 1.9, -cell.r * 0.18 - 0.9, 0.9, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+export function textAt(ctx, str, x, y, size, color = '#f4f7ff', weight = 'bold', align = 'center') {
+  ctx.font = `${weight} ${size}px ${FONT}`;
+  ctx.textAlign = align;
+  ctx.lineJoin = 'round'; // no spikes on sharp letters
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = 'rgba(11, 29, 58, 0.85)';
+  ctx.strokeText(str, x, y);
+  ctx.fillStyle = color;
+  ctx.fillText(str, x, y);
+}
+
+export function text(ctx, str, y, size, color = '#f4f7ff', weight = 'bold') {
+  textAt(ctx, str, W / 2, y, size, color, weight);
+}
+
+// A rounded button with a centred label.
+export function drawButton(ctx, r, label, fill = '#ffcc4d', color = '#0b1d3a', size = 16) {
+  ctx.fillStyle = fill;
+  ctx.beginPath();
+  ctx.roundRect(r.x, r.y, r.w, r.h, 10);
+  ctx.fill();
+  // Plain label without outline, so dark text on a light button stays crisp.
+  // A label wider than the button is made smaller (long names, ZR-70).
+  ctx.font = `bold ${fitTo(ctx, label, size, r.w - 16)}px ${FONT}`;
+  ctx.textAlign = 'center';
+  ctx.fillStyle = color;
+  ctx.fillText(label, r.x + r.w / 2, r.y + r.h / 2 + size * 0.35);
+}
+
+// The largest bold font size, at most `size`, at which `str` fits in `room`
+// pixels (never below 9). Leaves that font set on the context.
+export function fitTo(ctx, str, size, room) {
+  ctx.font = `bold ${size}px ${FONT}`;
+  const width = ctx.measureText(str)?.width ?? 0;
+  if (width <= room) return size;
+  const smaller = Math.max(Math.floor((size * room) / width), 9);
+  ctx.font = `bold ${smaller}px ${FONT}`;
+  return smaller;
+}
+
+// The store: balance, three tabs, one row per item, a toast and a back button.
+export function drawStore(ctx, s) {
+  ctx.fillStyle = 'rgba(11, 29, 58, 0.6)';
+  ctx.fillRect(0, 0, W, H);
+  text(ctx, t(s.lang, 'store'), 50, 30, '#ffcc4d');
+  // A message briefly takes the place of the balance, away from the rows.
+  if (s.store.messageTime > 0) {
+    drawButton(ctx, { x: 20, y: 61, w: W - 40, h: 28 }, t(s.lang, s.store.message), '#f4f7ff', '#0b1d3a', 14);
+  } else {
+    text(ctx, t(s.lang, 'credits', { n: formatNumber(s.lang, s.credits) }), 80, 16, '#ffcc4d', 'normal');
+  }
+  for (const { category, rect } of storeTabs()) {
+    const active = category === s.store.tab;
+    drawButton(ctx, rect, t(s.lang, TAB_KEYS[category]), active ? '#ffcc4d' : 'rgba(255,255,255,0.14)', active ? '#0b1d3a' : '#f4f7ff', 14);
+  }
+  for (const { item, row, button } of storeRows(s.store.tab)) {
+    ctx.fillStyle = 'rgba(255,255,255,0.08)';
+    ctx.beginPath(); ctx.roundRect(row.x, row.y, row.w, row.h, 8); ctx.fill();
+    let nameX = row.x + 14;
+    if (item.head) {
+      ctx.fillStyle = item.head;
+      ctx.strokeStyle = item.tail;
+      ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(row.x + 22, row.y + row.h / 2, 10, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      nameX = row.x + 42;
+    }
+    textAt(ctx, t(s.lang, item.id), nameX, row.y + row.h / 2 + 5, 15, '#f4f7ff', 'bold', 'left');
+    if (isEquipped(s, item.id)) {
+      drawButton(ctx, button, t(s.lang, 'active'), '#7ee0a8', '#0b1d3a', 13);
+    } else if (s.owned.includes(item.id)) {
+      drawButton(ctx, button, t(s.lang, 'choose'), 'rgba(255,255,255,0.22)', '#f4f7ff', 14);
+    } else {
+      const affordable = s.credits >= item.price;
+      drawButton(ctx, button, formatNumber(s.lang, item.price), affordable ? '#ffcc4d' : 'rgba(255,204,77,0.35)', '#0b1d3a', 14);
+    }
+  }
+  drawButton(ctx, STORE_BACK_BUTTON, t(s.lang, 'back'));
+}
+
+// A gear icon: a ring with eight teeth.
+// The settings icon (ZR-87): a solid gear with 8 square teeth and a round
+// hole, instead of loose strokes that looked like a stretched sun.
+export const GEAR_TEETH = 8;
+export function gearPoints(cx, cy, outer = 13, inner = 9.5) {
+  const points = [];
+  const step = (Math.PI * 2) / GEAR_TEETH;
+  for (let i = 0; i < GEAR_TEETH; i++) {
+    const a = i * step - Math.PI / 2;
+    // base of the tooth, top of the tooth (slightly narrower), base again
+    for (const [da, r] of [[-0.42, inner], [-0.26, outer], [0.26, outer], [0.42, inner]]) {
+      points.push({ x: cx + Math.cos(a + da * step) * r, y: cy + Math.sin(a + da * step) * r });
+    }
+  }
+  return points;
+}
+
+export function drawGear(ctx, r) {
+  const cx = r.x + r.w / 2;
+  const cy = r.y + r.h / 2;
+  ctx.fillStyle = 'rgba(255,255,255,0.14)';
+  ctx.beginPath(); ctx.roundRect(r.x, r.y, r.w, r.h, 10); ctx.fill();
+  ctx.fillStyle = '#f4f7ff';
+  ctx.beginPath();
+  gearPoints(cx, cy).forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+  ctx.closePath();
+  ctx.arc(cx, cy, 4.5, 0, Math.PI * 2, true); // the hole
+  ctx.fill('evenodd');
+}
+
+// Settings: change language or username, or go back.
+export function drawSettings(ctx, s) {
+  text(ctx, t(s.lang, 'settings'), 120, 30, '#ffcc4d');
+  const languageName = LANGUAGES.find((l) => l.code === s.lang).name;
+  const labels = {
+    lang: `${t(s.lang, 'language')}: ${languageName}`,
+    sound: t(s.lang, 'sound'), // ZR-102: the switch shows on/off by colour and icon
+    recovery: t(s.lang, 'recoveryShow'),
+    restore: t(s.lang, 'recoveryEnter'),
+    privacy: t(s.lang, 'privacy'),
+    adPrivacy: t(s.lang, 'adPrivacy'),
+    deleteAccount: t(s.lang, 'deleteAccount'),
+  };
+  const buttons = settingsButtons(settingsKeys(s));
+  for (const { key, rect } of buttons) {
+    const danger = key === 'deleteAccount'; // in red (ZR-89)
+    // The sound switch (ZR-102): green when on; grey and crossed out when off.
+    const on = SWITCHES[key]?.(s);
+    const fill = on ? '#7ee0a8' : 'rgba(255,255,255,0.14)';
+    const color = on ? '#0b1d3a' : danger ? '#ff8a8a' : '#f4f7ff';
+    drawIconButton(ctx, rect, SETTINGS_ICONS[key], labels[key], fill, color, on === false);
+  }
+  drawButton(ctx, STORE_BACK_BUTTON, t(s.lang, 'back'));
+}
+
+// The icon per settings button (ZR-102) and the switches among them.
+export const SETTINGS_ICONS = {
+  lang: 'globe', sound: 'speaker', recovery: 'key', restore: 'restore', privacy: 'lock',
+  adPrivacy: 'megaphone', deleteAccount: 'trash',
+};
+const SWITCHES = { sound: (s) => s.sound };
+
+// A rounded button with an icon on the left and its label next to it (ZR-102).
+export function drawIconButton(ctx, r, icon, label, fill, color, crossed = false, size = 17) {
+  ctx.fillStyle = fill;
+  ctx.beginPath();
+  ctx.roundRect(r.x, r.y, r.w, r.h, 10);
+  ctx.fill();
+  drawIcon(ctx, icon, r.x + 24, r.y + r.h / 2, 22, color, crossed);
+  ctx.font = `bold ${fitTo(ctx, label, size, r.w - 56)}px ${FONT}`;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = color;
+  ctx.fillText(label, r.x + 44, r.y + r.h / 2 + size * 0.35);
+}
+
+// A button with only an icon in the middle: the store and the leaderboard on
+// the home screen (ZR-102).
+export function drawIconOnly(ctx, r, icon) {
+  ctx.fillStyle = '#ffcc4d';
+  ctx.beginPath();
+  ctx.roundRect(r.x, r.y, r.w, r.h, 10);
+  ctx.fill();
+  drawIcon(ctx, icon, r.x + r.w / 2, r.y + r.h / 2, 32, '#0b1d3a');
+}
+
+// The question before deleting the account (ZR-89): what goes, that it
+// cannot be undone, and confirm or cancel.
+export function drawDeleteAccount(ctx, s) {
+  text(ctx, t(s.lang, 'deleteTitle'), 120, fitTo(ctx, t(s.lang, 'deleteTitle'), 26, W - 24), '#ff8a8a');
+  lines(ctx, t(s.lang, 'deleteText'), 180, 15);
+  text(ctx, t(s.lang, 'deleteWarning'), 400, fitTo(ctx, t(s.lang, 'deleteWarning'), 17, W - 24), '#ffcc4d');
+  const busy = s.deletion.status === 'loading';
+  drawButton(ctx, DELETE_CONFIRM, t(s.lang, busy ? 'deleteBusy' : 'deleteConfirm'), '#ff6b6b', '#0b1d3a', 17);
+  drawButton(ctx, DELETE_CANCEL, t(s.lang, 'deleteCancel'), 'rgba(255,255,255,0.14)', '#f4f7ff', 16);
+  if (s.deletion.status === 'deleteFailed') text(ctx, t(s.lang, 'deleteFailed'), 580, fitTo(ctx, t(s.lang, 'deleteFailed'), 15, W - 24), '#ff8a8a', 'normal');
+}
+
+// Several centred lines of text, split on '\n'.
+export function lines(ctx, str, y, size, color = '#f4f7ff') {
+  str.split('\n').forEach((line, i) => text(ctx, line, y + i * (size + 8), size, color, 'normal'));
+}
+
+// The age question (ZR-25): the question, two answers and a note. No
+// privacy button here since ZR-93 (it is in the settings).
+export function drawAge(ctx, s) {
+  text(ctx, GAME_NAME, 120, 30, '#ffcc4d');
+  text(ctx, t(s.lang, 'ageQuestion'), 230, 22);
+  drawButton(ctx, AGE_YES, t(s.lang, 'ageYes'));
+  drawButton(ctx, AGE_NO, t(s.lang, 'ageNo'), 'rgba(255,255,255,0.14)', '#f4f7ff');
+  lines(ctx, t(s.lang, 'ageNote'), 470, 15);
+}
+
+// The player's recovery code (ZR-25), or why it cannot be shown.
+export function drawRecovery(ctx, s) {
+  text(ctx, t(s.lang, 'recoveryTitle'), 120, 26, '#ffcc4d');
+  if (s.recovery.status === 'ready') {
+    text(ctx, s.recovery.code, 290, 30, '#ffcc4d');
+    lines(ctx, t(s.lang, 'recoveryHint'), 370, 14);
+  } else {
+    text(ctx, t(s.lang, s.recovery.status === 'offline' ? 'offline' : 'loading'), 290, 17, '#f4f7ff', 'normal');
+  }
+  drawButton(ctx, STORE_BACK_BUTTON, t(s.lang, 'back'));
+}
+
+// Entering a recovery code from another device (ZR-25).
+const RESTORE_COLORS = { restoreOk: '#7ee0a8', restoreInvalid: '#ff8a8a', restoreLimit: '#ff8a8a', offline: '#ff8a8a' };
+export function drawRestore(ctx, s) {
+  text(ctx, t(s.lang, 'restoreTitle'), 120, 26, '#ffcc4d');
+  lines(ctx, t(s.lang, 'restoreHint'), 165, 15);
+  ctx.fillStyle = '#f4f7ff';
+  ctx.beginPath(); ctx.roundRect(CODE_FIELD.x, CODE_FIELD.y, CODE_FIELD.w, CODE_FIELD.h, 10); ctx.fill();
+  const typed = s.restore.draft.length > 0;
+  ctx.font = `bold 20px ${FONT}`;
+  ctx.textAlign = 'center';
+  ctx.fillStyle = typed ? '#0b1d3a' : 'rgba(11,29,58,0.45)';
+  ctx.fillText(typed ? s.restore.draft : t(s.lang, 'tapToType'), W / 2, CODE_FIELD.y + 33);
+  if (s.restore.status) {
+    text(ctx, t(s.lang, s.restore.status), 338, 15, RESTORE_COLORS[s.restore.status] ?? '#f4f7ff', 'normal');
+  }
+  drawButton(ctx, CODE_CONFIRM, t(s.lang, 'restoreButton'));
+  drawButton(ctx, STORE_BACK_BUTTON, t(s.lang, 'back'));
+}
+
+// The back button on the language and name screens, only when they were
+// opened from the settings.
+export function drawSettingsBack(ctx, s) {
+  if (s.flow === 'settings') drawButton(ctx, STORE_BACK_BUTTON, t(s.lang, 'back'));
+}
+
+// Settings: one button per language, each in its own language (three since
+// ZR-115; the first start follows the phone).
+export function drawLanguagePicker(ctx, s) {
+  text(ctx, GAME_NAME, 110, 30, '#ffcc4d');
+  text(ctx, t(s.lang, 'chooseLanguage'), 160, 18, '#f4f7ff', 'normal');
+  for (const b of languageButtons()) {
+    const current = b.code === s.lang;
+    drawButton(ctx, b.rect, b.name, current ? '#ffcc4d' : 'rgba(255,255,255,0.14)', current ? '#0b1d3a' : '#f4f7ff', 19);
+  }
+}
+
+// Username entry: a field showing what was typed (or a hint), a blinking
+// cursor, the rules, an error if needed and a continue button.
+export function drawNameEntry(ctx, s) {
+  text(ctx, t(s.lang, 'yourName'), 200, 22, '#ffcc4d');
+  ctx.fillStyle = '#f4f7ff';
+  ctx.beginPath(); ctx.roundRect(NAME_FIELD.x, NAME_FIELD.y, NAME_FIELD.w, NAME_FIELD.h, 10); ctx.fill();
+  const typed = s.nameDraft.length > 0;
+  const cursor = Math.floor(s.t * 2) % 2 === 0 ? '|' : '';
+  const shown = typed ? s.nameDraft + cursor : t(s.lang, 'tapToType');
+  fitTo(ctx, `${s.nameDraft}|`, 20, NAME_FIELD.w - 20); // a long name gets smaller (ZR-70)
+  ctx.textAlign = 'center';
+  ctx.fillStyle = typed ? '#0b1d3a' : 'rgba(11,29,58,0.45)';
+  ctx.fillText(shown, W / 2, NAME_FIELD.y + 33);
+  // nameError is a message key: what to fix (ZR-74) or the server's answer;
+  // `true` (older state) means a generic invalid name.
+  const error = s.nameError === true ? 'nameInvalid' : s.nameError;
+  const message = error ? t(s.lang, error, { char: `“${badNameChar(s.nameDraft) ?? ''}”` }) : t(s.lang, 'nameHint');
+  if (error) { // a red border around the field
+    ctx.strokeStyle = '#ff8a8a';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.roundRect(NAME_FIELD.x, NAME_FIELD.y, NAME_FIELD.w, NAME_FIELD.h, 10); ctx.stroke();
+  }
+  text(ctx, message, 338, fitTo(ctx, message, 15, W - 24), error ? '#ff8a8a' : '#f4f7ff', 'normal');
+  drawButton(ctx, NAME_CONTINUE, t(s.lang, s.nameCheck ? 'nameChecking' : 'continue')); // ZR-83
+}
+
+// The first run of a new player (ZR-112): a blinking hand under the cell
+// with "Tap to swim" until a few taps, and a tip at the top when something
+// appears for the first time.
+export function drawHand(ctx, x, y, t) {
+  const press = Math.abs(Math.sin(t * 4));
+  ctx.save();
+  ctx.translate(x, y + press * 6);
+  ctx.scale(1.5, 1.5);
+  ctx.globalAlpha = 0.55 + press * 0.45;
+  ctx.fillStyle = '#ffffff';
+  ctx.strokeStyle = '#0b1d3a';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.roundRect(-4, -18, 8, 20, 4); ctx.fill(); ctx.stroke(); // finger
+  ctx.beginPath(); ctx.roundRect(-11, -2, 22, 20, 7); ctx.fill(); ctx.stroke(); // palm
+  ctx.beginPath(); ctx.roundRect(-16, 2, 8, 12, 4); ctx.fill(); ctx.stroke(); // thumb
+  ctx.restore();
+  ctx.strokeStyle = `rgba(255, 255, 255, ${(1 - press).toFixed(3)})`;
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(x, y - 30, 6 + press * 14, 0, Math.PI * 2); ctx.stroke(); // the tap ripple
+}
+
+export function drawTutorial(ctx, s) {
+  const tut = s.tutorial;
+  if (showsHand(s)) {
+    drawHand(ctx, s.cell.x + 4, s.cell.y + 62, s.t);
+    const label = t(s.lang, 'tipTap');
+    text(ctx, label, s.cell.y + 118, fitSize(ctx, label, 20), '#ffcc4d');
+  }
+  if (!tut.tip) return;
+  const label = t(s.lang, tut.tip.key);
+  ctx.save();
+  ctx.globalAlpha = Math.min(1, tut.tip.t / (TIP_TIME * 0.2));
+  ctx.fillStyle = 'rgba(11, 29, 58, 0.75)';
+  ctx.beginPath(); ctx.roundRect(12, 118, W - 24, 40, 12); ctx.fill();
+  text(ctx, label, 145, fitTo(ctx, label, 19, W - 44), '#ffcc4d'); // always inside the box
+  ctx.restore();
+}
+
+// One leaderboard row: rank, username and best score; the player's own row
+// is highlighted.
+export function drawLeaderboardRow(ctx, s, row, y) {
+  ctx.fillStyle = row.me ? 'rgba(255,204,77,0.28)' : 'rgba(255,255,255,0.08)';
+  ctx.beginPath(); ctx.roundRect(12, y, W - 24, LEADERBOARD_ROW_H - 4, 8); ctx.fill();
+  const base = y + LEADERBOARD_ROW_H / 2 + 3;
+  textAt(ctx, `${row.rank}.`, 46, base, 15, '#ffcc4d', 'bold', 'right');
+  const best = formatNumber(s.lang, row.best);
+  const bestWidth = ctx.measureText(best)?.width ?? 0;
+  // A long name gets smaller so it never runs into the score (ZR-70).
+  textAt(ctx, row.username, 58, base, fitTo(ctx, row.username, 15, W - 24 - bestWidth - 12 - 58), '#f4f7ff', 'bold', 'left');
+  textAt(ctx, best, W - 24, base, 15, '#f4f7ff', 'bold', 'right');
+}
+
+// The rows of the board, scrolled and cut off at the edges of the list
+// area, with a thin scroll bar when the list is longer than the screen
+// (ZR-60).
+export function drawLeaderboardList(ctx, s, board) {
+  const scroll = board.scroll ?? 0;
+  const top = listTop(board.tab); // lower on the friends tab (ZR-82)
+  const view = leaderboardViewHeight(board);
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, top - 2, W, view + 2); ctx.clip();
+  ctx.translate(0, -scroll);
+  board.top.forEach((row, i) => drawLeaderboardRow(ctx, s, row, top + i * LEADERBOARD_ROW_H));
+  if (showsOwnRow(board)) {
+    const y = top + board.top.length * LEADERBOARD_ROW_H;
+    text(ctx, '…', y + 16, 16, 'rgba(244,247,255,0.6)', 'normal');
+    drawLeaderboardRow(ctx, s, board.me, y + LEADERBOARD_GAP);
+  }
+  ctx.restore();
+  const max = maxLeaderboardScroll(board);
+  if (max > 0) {
+    const thumb = Math.max((view * view) / leaderboardContentHeight(board), 30);
+    const y = top + (scroll / max) * (view - thumb);
+    ctx.fillStyle = 'rgba(244,247,255,0.45)';
+    ctx.beginPath(); ctx.roundRect(W - 9, y, 4, thumb, 2); ctx.fill();
+  }
+}
+
+const LEADERBOARD_MESSAGES = { loading: 'loading', offline: 'offline', young: 'leaderboardAge' };
+const EMPTY_KEYS = { global: 'noScores', friends: 'noFriends' };
+const SCOPE_KEYS = { global: 'tabGlobal', friends: 'tabFriends' };
+
+// The leaderboard (ZR-20): two tabs (all time, friends; ZR-108), the top rows and, when the player is
+// not in the top, their own row below a gap.
+export function drawLeaderboard(ctx, s) {
+  ctx.fillStyle = 'rgba(11, 29, 58, 0.6)';
+  ctx.fillRect(0, 0, W, H);
+  text(ctx, t(s.lang, 'leaderboard'), 50, 30, '#ffcc4d');
+  const board = s.leaderboard;
+  for (const { scope, rect } of leaderboardTabs()) {
+    const active = scope === board.tab;
+    drawButton(ctx, rect, t(s.lang, SCOPE_KEYS[scope]),
+      active ? '#ffcc4d' : 'rgba(255,255,255,0.14)', active ? '#0b1d3a' : '#f4f7ff', 14);
+  }
+  const messageY = board.tab === 'friends' ? 340 : 300;
+  if (board.status !== 'ready') {
+    text(ctx, t(s.lang, LEADERBOARD_MESSAGES[board.status]), messageY, 17, '#f4f7ff', 'normal');
+  } else if (board.top.length === 0) {
+    text(ctx, t(s.lang, EMPTY_KEYS[board.tab]), messageY, 17, '#f4f7ff', 'normal');
+  } else {
+    drawLeaderboardList(ctx, s, board);
+  }
+  if (board.tab === 'friends') drawFriendsPanel(ctx, s);
+  drawButton(ctx, STORE_BACK_BUTTON, t(s.lang, 'back'));
+}
+
+// Messages of the friends panel and their colours (ZR-21).
+const FRIEND_COLORS = {
+  friendAdded: '#7ee0a8', friendAlready: '#7ee0a8', linkCopied: '#7ee0a8', shareManual: '#ffcc4d',
+  friendUnknown: '#ff8a8a', friendSelf: '#ff8a8a', friendLimit: '#ff8a8a', shareFailed: '#ff8a8a', offline: '#ff8a8a',
+};
+
+// The friends panel on the friends tab (ZR-82): the player's code with
+// "Delen", a field for a friend's code with "Toevoegen", and one message.
+export function drawFriendsPanel(ctx, s) {
+  const code = t(s.lang, 'yourCodeLine', { code: s.friendCode ?? '—' });
+  textAt(ctx, code, 14, FRIEND_SHARE.y + 27, fitTo(ctx, code, 17, FRIEND_SHARE.x - 24), '#ffcc4d', 'bold', 'left');
+  drawButton(ctx, FRIEND_SHARE, t(s.lang, 'shareButton'), '#7ee0a8', '#0b1d3a', 16);
+  ctx.fillStyle = '#f4f7ff';
+  ctx.beginPath(); ctx.roundRect(FRIEND_FIELD.x, FRIEND_FIELD.y, FRIEND_FIELD.w, FRIEND_FIELD.h, 10); ctx.fill();
+  const typed = s.friends.draft.length > 0;
+  const shown = typed ? s.friends.draft : t(s.lang, 'friendCodeHint');
+  ctx.font = `bold ${fitTo(ctx, shown, typed ? 20 : 15, FRIEND_FIELD.w - 16)}px ${FONT}`;
+  ctx.textAlign = 'center';
+  ctx.fillStyle = typed ? '#0b1d3a' : 'rgba(11,29,58,0.45)';
+  ctx.fillText(shown, FRIEND_FIELD.x + FRIEND_FIELD.w / 2, FRIEND_FIELD.y + 27);
+  drawButton(ctx, FRIEND_ADD, t(s.lang, 'addButton'), '#ffcc4d', '#0b1d3a', fitSize(ctx, t(s.lang, 'addButton'), 16));
+  if (s.friends.status) {
+    const message = t(s.lang, s.friends.status, { name: s.friends.name, code: s.friendCode ?? '' });
+    text(ctx, message, FRIEND_MESSAGE_Y, fitTo(ctx, message, 15, W - 24), FRIEND_COLORS[s.friends.status] ?? '#f4f7ff', 'normal');
+  }
+}
+
+// A short message on the home screen (ZR-21), fading out at the end.
+export function drawToast(ctx, s) {
+  if (!s.toast || s.toast.time <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = Math.min(s.toast.time, 1);
+  drawButton(ctx, { x: 20, y: 64, w: W - 40, h: 34 }, t(s.lang, s.toast.key, s.toast.vars), '#7ee0a8', '#0b1d3a', 15);
+  // A completed mission sparkles (ZR-113).
+  if (s.toast.key === 'missionPaid') {
+    const twinkle = 7 + Math.abs(Math.sin(s.t * 6)) * 5;
+    drawStar(ctx, 24, 66, twinkle, '#ffcc4d', 5);
+    drawStar(ctx, W - 24, 66, twinkle, '#ffcc4d', 5);
+  }
+  ctx.restore();
+}
+
+// The title font (ZR-35): Luckiest Guy, stored in fonts/ and loaded by
+// main.js; until it is loaded the system font is used.
+export const TITLE_FONT = '"Lucky", "Trebuchet MS", system-ui, sans-serif';
+
+// One title line: tilted, with a vertical gradient, a thick outline and a
+// hard drop shadow.
+export function drawTitleLine(ctx, str, y, size, top, bottom) {
+  ctx.save();
+  ctx.translate(W / 2, y);
+  ctx.rotate(-0.06);
+  ctx.font = `${size}px ${TITLE_FONT}`;
+  ctx.textAlign = 'center';
+  ctx.lineJoin = 'round';
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+  ctx.shadowOffsetY = 5;
+  ctx.lineWidth = 10;
+  ctx.strokeStyle = '#0b1d3a';
+  ctx.strokeText(str, 0, 0);
+  ctx.shadowColor = 'transparent';
+  const fill = ctx.createLinearGradient(0, -size * 0.85, 0, 0);
+  fill.addColorStop(0, top);
+  fill.addColorStop(1, bottom);
+  ctx.fillStyle = fill;
+  ctx.fillText(str, 0, 0);
+  ctx.restore();
+}
+
+// The home screen title (ZR-35): "SEED &" in gold over "DESTROY" in pink.
+// The brand name is the same in every language.
+export function drawTitle(ctx) {
+  const [first, second] = GAME_NAME.toUpperCase().split(' & ');
+  drawTitleLine(ctx, `${first} &`, 150, 52, '#fff38a', '#ffb02e');
+  drawTitleLine(ctx, second, 205, 60, '#ff9ebd', '#ff4f8b');
+}
+
+// Colourful soft glows behind the home screen (ZR-34).
+export const GLOWS = [
+  [40, 120, 140, 'rgba(255, 79, 139, 0.22)'],
+  [330, 300, 150, 'rgba(0, 229, 255, 0.16)'],
+  [80, 470, 130, 'rgba(176, 124, 255, 0.2)'],
+  [300, 80, 90, 'rgba(255, 224, 102, 0.14)'],
+];
+
+export function drawGlows(ctx, t) {
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  GLOWS.forEach(([x, y, r, color], i) => {
+    const rr = r * (1 + 0.06 * Math.sin(t * 0.8 + i * 1.7));
+    const glow = ctx.createRadialGradient(x, y, 0, x, y, rr);
+    glow.addColorStop(0, color);
+    glow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(x, y, rr, 0, Math.PI * 2); ctx.fill();
+  });
+  ctx.restore();
+}
+
+// A cartoon sperm cell with a face and a weapon (ZR-34), in the look of the
+// player cell (ZR-123): an outlined tail and head, a shine, two googly eyes,
+// brows and a mouth by mood (happy, laugh, serious, angry) and a toy weapon:
+// a blue pistol with a comic star flash, or a small sword.
+export function drawFighter(ctx, f, t) {
+  const size = f.size;
+  ctx.save();
+  ctx.translate(f.x, f.y);
+  if (f.flip) ctx.scale(-1, 1);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  for (const [color, extra] of [[INK, 2.5], [f.tail, 0]]) { // the tail
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3 + extra;
+    ctx.beginPath();
+    ctx.moveTo(-size, 0);
+    for (let i = 1; i <= 12; i++) ctx.lineTo(-size - i * 3, Math.sin(i * 0.7 + t * 14) * i * 0.45);
+    ctx.stroke();
+  }
+  ctx.fillStyle = f.head; // the head
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 2.2;
+  ctx.beginPath(); ctx.ellipse(0, 0, size * 1.25, size, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
+  ctx.beginPath(); ctx.ellipse(-size * 0.45, -size * 0.5, size * 0.35, size * 0.15, -0.3, 0, Math.PI * 2); ctx.fill();
+  for (const x of [0.3, 0.85]) { // googly eyes
+    ctx.fillStyle = '#ffffff';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath(); ctx.arc(size * x, -size * 0.25, 3, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = INK;
+    ctx.beginPath(); ctx.arc(size * x + 0.8, -size * 0.22, 1.5, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  if (f.mood === 'laugh') {
+    ctx.fillStyle = INK;
+    ctx.arc(size * 0.6, size * 0.25, size * 0.36, 0, Math.PI);
+    ctx.closePath();
+    ctx.fill();
+  } else if (f.mood === 'serious' || f.mood === 'angry') {
+    const brow = f.mood === 'angry' ? 0.75 : 0.65;
+    ctx.moveTo(size * 0.05, -size * brow); ctx.lineTo(size * 0.5, -size * 0.52);
+    ctx.moveTo(size * 1.1, -size * brow); ctx.lineTo(size * 0.65, -size * 0.52);
+    ctx.moveTo(size * 0.35, size * 0.42);
+    if (f.mood === 'angry') ctx.quadraticCurveTo(size * 0.6, size * 0.22, size * 0.9, size * 0.47);
+    else ctx.lineTo(size * 0.85, size * 0.42);
+    ctx.stroke();
+  } else {
+    ctx.arc(size * 0.6, size * 0.15, size * 0.35, 0.2, Math.PI - 0.2);
+    ctx.stroke();
+  }
+  if (f.weapon === 'gun') {
+    toyPart(ctx, size * 0.9, size * 0.45, 4, 6, 1.5, '#ff8a3d', 1.4); // grip
+    toyPart(ctx, size * 0.9, size * 0.2, size * 1.2, 5, 2.5, '#4dabff', 1.4); // slide
+    if (Math.sin(t * 9 + f.x) > 0.3) {
+      ctx.save();
+      ctx.translate(size * 2.35, size * 0.45);
+      drawComicStar(ctx, 6, 6, '#ffe14d', 1.2);
+      ctx.restore();
+    }
+  } else {
+    ctx.save();
+    ctx.translate(size * 0.9, size * 0.5);
+    ctx.rotate(Math.sin(t * 7 + f.y) * 0.5 - Math.PI / 4);
+    ctx.fillStyle = '#e8f4ff'; // blade
+    ctx.lineWidth = 1.4;
+    ctx.beginPath(); ctx.moveTo(2, -2.2); ctx.lineTo(size * 1.6, -2.2); ctx.lineTo(size * 1.9, 0); ctx.lineTo(size * 1.6, 2.2); ctx.lineTo(2, 2.2); ctx.closePath(); ctx.fill(); ctx.stroke();
+    toyPart(ctx, 0, -5, 3, 10, 1.5, '#ffd23f', 1.2); // crossguard
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+// A spiky star burst, used for flashes, sparks and comic bursts.
+export function drawStar(ctx, x, y, r, color, points = 8) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  for (let i = 0; i < points * 2; i++) {
+    const a = (i / (points * 2)) * Math.PI * 2;
+    const rr = i % 2 ? r * 0.45 : r;
+    ctx.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr);
+  }
+  ctx.closePath();
+  ctx.fill();
+}
+
+// The fighters around the cloud, relative to its centre (ZR-34).
+export const BRAWL_FIGHTERS = [
+  { dx: -52, dy: -30, head: '#ffc2d6', tail: '#ff9ebd', mood: 'laugh', weapon: 'sword', flip: true },
+  { dx: 58, dy: -25, head: '#c4f5df', tail: '#8de8c0', mood: 'angry', weapon: 'gun', flip: false },
+  { dx: -55, dy: 35, head: '#fff3a8', tail: '#ffe066', mood: 'serious', weapon: 'gun', flip: true },
+  { dx: 0, dy: -42, head: '#ffffff', tail: '#ffffff', mood: 'happy', weapon: 'sword', flip: false },
+];
+const PUFFS = [[0, 0, 38], [-30, -15, 26], [30, -20, 28], [-35, 20, 24], [38, 25, 26], [0, -30, 22], [0, 35, 22]];
+
+// The home screen brawl (option C, chosen by the owner): a comic dust cloud
+// with fighters, weapons and foes sticking out, sparks and POW / ZAP bursts.
+// Everything moves with the time t.
+export function drawBrawl(ctx, s, cx, cy) {
+  const time = s.t;
+  // The dust cloud in one outlined shape (ZR-123).
+  drawBlobs(ctx, PUFFS.map(([dx, dy, r], i) => {
+    const rr = r * (1 + 0.08 * Math.sin(time * 6 + i * 1.3));
+    return [cx + dx + Math.sin(time * 3 + i) * 3, cy + dy, rr, rr];
+  }), '#eef2fb', 3);
+  drawWbc(ctx, { x: cx + 56 + Math.sin(time * 4) * 4, y: cy + 37, r: 14 }, time);
+  drawPill(ctx, { x: cx + 32, y: cy - 50, r: 10, phase: time * 3 });
+  for (const f of BRAWL_FIGHTERS) {
+    const jiggle = Math.sin(time * 8 + f.dx) * 4;
+    drawFighter(ctx, { ...f, x: cx + f.dx + jiggle, y: cy + f.dy + Math.cos(time * 7 + f.dy) * 2, size: 12 }, time);
+  }
+  [[-68, -45], [75, 5], [-30, 60]].forEach(([dx, dy], i) => {
+    const pop = Math.max(Math.sin(time * 5 + i * 2.1), 0);
+    if (pop > 0.05) {
+      ctx.save();
+      ctx.translate(cx + dx, cy + dy);
+      drawComicStar(ctx, 7 * pop, 5, '#ffe14d', 1.2);
+      ctx.restore();
+    }
+  });
+  // POW and ZAP take turns, as comic words (ZR-123).
+  const phase = (time % 2.4) / 2.4;
+  const word = phase < 0.5 ? 'pow' : 'zap';
+  const k = Math.sin((phase % 0.5) * 2 * Math.PI);
+  if (k > 0) {
+    const pow = word === 'pow';
+    ctx.save();
+    ctx.translate(cx + (pow ? 105 : -110), cy + (pow ? -40 : 5));
+    ctx.rotate(pow ? 0.15 : -0.2);
+    ctx.scale(k, k);
+    drawComicStar(ctx, 28, 10, pow ? '#ff4f8b' : '#ffe14d', 2.5);
+    ctx.font = `15px ${TITLE_FONT}`;
+    ctx.textAlign = 'center';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = INK;
+    ctx.lineWidth = 4;
+    ctx.strokeText(t(s.lang, word), 0, 5);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(t(s.lang, word), 0, 5);
+    ctx.restore();
+  }
+}
+
+// The greeting is split in two lines, with the name on a line of its own,
+// when it does not fit on one line (long usernames, ZR-42).
+export function greetingLines(template, name) {
+  const at = template.indexOf('{name}');
+  const before = template.slice(0, at).trim();
+  const after = template.slice(at + '{name}'.length);
+  if (before) return [before, name + after];
+  return [name + after[0], after.slice(1).trim()];
+}
+
+export const GREETING_MAX = W - 32; // widest greeting on one line, in px
+
+// The largest font size up to `size` at which the text fits the screen.
+export function fitSize(ctx, str, size) {
+  ctx.font = `bold ${size}px ${FONT}`;
+  const width = ctx.measureText(str)?.width ?? 0;
+  return width <= GREETING_MAX ? size : Math.max(Math.floor((size * GREETING_MAX) / width), 12);
+}
+
+export function drawGreeting(ctx, s) {
+  const line = t(s.lang, 'greeting', { name: s.name });
+  if (fitSize(ctx, line, 20) === 20) {
+    text(ctx, line, 250, 20);
+    return;
+  }
+  const [first, second] = greetingLines(t(s.lang, 'greeting'), s.name);
+  text(ctx, first, 240, fitSize(ctx, first, 18));
+  text(ctx, second, 262, fitSize(ctx, second, 18), '#ffcc4d');
+}
+
+// Credits earned in this run, top right while playing, with the streak
+// multiplier below it once a streak pays extra (ZR-23).
+export function drawRunCredits(ctx, s) {
+  textAt(ctx, t(s.lang, 'runCredits', { n: s.runCredits }), W - 14, 30, 14, '#ffcc4d', 'bold', 'right');
+  const bonus = streakBonus(s.streak);
+  // The multiplier: what a gate pays now compared to a gate without streak.
+  if (bonus) textAt(ctx, t(s.lang, 'streak', { n: bonus / CREDITS_PER_GATE + 1 }), W - 14, 50, 14, '#ff7ab6', 'bold', 'right');
+}
+
+const CHALLENGE_KEYS = { gates_run: 'challengeGatesRun', gates_day: 'challengeGatesDay', runs_day: 'challengeRunsDay' };
+
+// Today's challenge on the home screen (ZR-23), in place of the subtitles.
+export function drawChallenge(ctx, s) {
+  const c = s.challenge;
+  text(ctx, t(s.lang, CHALLENGE_KEYS[c.kind], { n: c.target }), 410, 16, '#f4f7ff', 'normal');
+  const line = c.done
+    ? t(s.lang, 'challengeDone', { r: c.reward })
+    : t(s.lang, 'challengeProgress', { p: Math.min(c.progress, c.target), n: c.target, r: c.reward });
+  text(ctx, line, 432, 16, c.done ? '#7ee0a8' : '#ffcc4d', 'normal');
+}
+
+// The current beginner mission (ZR-113) on the home screen, in place of the
+// daily challenge: "Mission 2/8: 20 gates in one run" and the progress.
+const MISSION_KEYS = { runs: 'missionRuns', gates: 'missionGates', buy: 'missionBuy', friend: 'missionFriend' };
+
+export function missionText(s) {
+  const m = s.mission;
+  let key = MISSION_KEYS[m.key];
+  if (m.key === 'days') key = m.target === 2 ? 'missionTomorrow' : 'missionDays';
+  return t(s.lang, key, { i: m.step + 1, c: m.count, n: m.target });
+}
+
+export function drawMission(ctx, s) {
+  const m = s.mission;
+  const line = missionText(s);
+  text(ctx, line, 410, fitSize(ctx, line, 16), '#f4f7ff', 'normal');
+  text(ctx, t(s.lang, 'challengeProgress', { p: Math.min(m.progress, m.target), n: m.target, r: m.reward }), 432, 16, '#ffcc4d', 'normal');
+}
+
+export function draw(ctx, s) {
+  drawBackground(ctx, s);
+  if (s.state === 'start') drawGlows(ctx, s.t);
+  if (s.state === 'store') {
+    drawStore(ctx, s);
+    return;
+  }
+  if (s.state === 'settings') {
+    drawSettings(ctx, s);
+    return;
+  }
+  if (s.state === 'age') {
+    drawAge(ctx, s);
+    return;
+  }
+  if (s.state === 'delete') {
+    drawDeleteAccount(ctx, s);
+    return;
+  }
+  if (s.state === 'leaderboard') {
+    drawLeaderboard(ctx, s);
+    return;
+  }
+  if (s.state === 'recovery') {
+    drawRecovery(ctx, s);
+    return;
+  }
+  if (s.state === 'restore') {
+    drawRestore(ctx, s);
+    return;
+  }
+  if (s.state === 'lang') {
+    drawLanguagePicker(ctx, s);
+    drawSettingsBack(ctx, s);
+    return;
+  }
+  if (s.state === 'name') {
+    drawNameEntry(ctx, s);
+    drawSettingsBack(ctx, s);
+    return;
+  }
+  // The playing field shakes at high scores; the score and hearts stay still.
+  const shake = s.state === 'play' ? shakeOffset(s.score, s.t) : { x: 0, y: 0 };
+  ctx.save();
+  ctx.translate(shake.x, shake.y);
+  // Enemies swim behind the gate walls; pickups and the player are in front.
+  const mood = floaterMood(s); // the floaters react to the player (ZR-111)
+  for (const e of s.enemies) if (!e.splat) drawEnemy(ctx, e, s.t, mood);
+  const view = zoneView(s); // the walls follow the zone (ZR-114)
+  for (const g of s.gates) if (!g.destroyed) drawGate(ctx, s.t, g, view);
+  for (const e of s.enemies) if (e.splat) drawSplat(ctx, e, s.t); // stuck on a wall, in front of it (ZR-117)
+  for (const p of s.pickups) drawPickup(ctx, p, s.t);
+  for (const b of s.boxes) drawBox(ctx, b, s.t);
+  drawBullets(ctx, s.bullets);
+  drawMissiles(ctx, s.missiles, s.t);
+  drawBursts(ctx, s.bursts);
+  drawWrecks(ctx, s.wrecks ?? [], s.t);
+  drawSparks(ctx, s);
+  drawZaps(ctx, s);
+  drawComics(ctx, s); // "STRIKE!" and "SPLAT!" (ZR-117)
+  drawPopups(ctx, s.popups);
+  if (s.state === 'launch') drawLaunch(ctx, s);
+  drawCellEffects(ctx, s);
+  // On the home screen the brawl takes the place of the player cell (ZR-34).
+  if (s.state !== 'start' && cellVisible(s.invulnerable)) drawCell(ctx, s);
+  if (s.state === 'play') drawHeldWeapon(ctx, s);
+  ctx.restore();
+
+  if (s.state === 'play' || s.state === 'dead' || s.state === 'revive') {
+    text(ctx, String(s.score), 80, 44);
+    drawHearts(ctx, s.hearts);
+    drawRunCredits(ctx, s);
+    drawEffectLabels(ctx, s);
+  }
+  if (s.state === 'revive') drawRevive(ctx, s);
+  if (s.state === 'play' && s.tutorial) drawTutorial(ctx, s);
+  if (s.state === 'start') {
+    drawTitle(ctx);
+    if (s.name) drawGreeting(ctx, s);
+    drawBrawl(ctx, s, W / 2, 330);
+    if (s.mission) {
+      drawMission(ctx, s); // beginner missions first, then the daily challenge (ZR-113)
+    } else if (s.challenge) {
+      drawChallenge(ctx, s);
+    } else {
+      text(ctx, t(s.lang, 'subtitle1'), 410, 16, '#f4f7ff', 'normal');
+      text(ctx, t(s.lang, 'subtitle2'), 432, 16, '#f4f7ff', 'normal');
+    }
+    text(ctx, t(s.lang, 'tapToStart'), 470, 20);
+    if (s.best) text(ctx, t(s.lang, 'best', { n: s.best }), 504, 16, '#ffd9e4', 'normal');
+    text(ctx, t(s.lang, 'credits', { n: formatNumber(s.lang, s.credits) }), 528, 16, '#ffcc4d', 'normal');
+    drawIconOnly(ctx, START_STORE_BUTTON, 'cart'); // icons instead of words (ZR-102)
+    drawIconOnly(ctx, LEADERBOARD_BUTTON, 'trophy');
+    drawGear(ctx, GEAR_BUTTON);
+    drawAdHome(ctx, s);
+    drawToast(ctx, s);
+    text(ctx, `v${VERSION}`, 620, 12, 'rgba(244,247,255,0.5)', 'normal');
+  }
+  if (s.state === 'dead') drawEnding(ctx, s);
+}
