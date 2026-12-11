@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<body style="margin:0;background:#222">
+<canvas id="c" width="630" height="500"></canvas>
+<script type="module">
+// itch.io cover (ZR-124): 630x500, the game title over the home screen brawl,
+// drawn with the real game code like the feature graphic.
+import { createGame } from '/src/logic.js';
+import { drawTitleLine, drawBrawl } from '/src/render.js';
+const face = new FontFace('Lucky', 'url(/fonts/LuckiestGuy-Regular.ttf)');
+document.fonts.add(await face.load());
+const c = document.getElementById('c'), ctx = c.getContext('2d');
+const s = createGame(() => 0.5, 130, 0, [], {}, 'en', { name: 'x', onboarded: true, age: 'ok' });
+window.paint = (t = 0.6) => {
+  s.t = t;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  const g = ctx.createLinearGradient(0, 0, 0, 500); g.addColorStop(0, '#1f4a86'); g.addColorStop(1, '#16305c');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, 630, 500);
+  const glow = (x, y, r, col) => { const rg = ctx.createRadialGradient(x, y, 0, x, y, r); rg.addColorStop(0, col); rg.addColorStop(1, 'rgba(0,0,0,0)'); ctx.fillStyle = rg; ctx.fillRect(0, 0, 630, 500); };
+  glow(90, 440, 220, 'rgba(176,124,255,0.25)'); glow(540, 120, 200, 'rgba(0,229,255,0.12)');
+  ctx.setTransform(1.55, 0, 0, 1.55, 315 - 180 * 1.55, -160);
+  drawTitleLine(ctx, 'SEED &', 150, 52, '#fff38a', '#ffb02e');
+  drawTitleLine(ctx, 'DESTROY', 205, 60, '#ff9ebd', '#ff4f8b');
+  ctx.setTransform(1.85, 0, 0, 1.85, 300 - 180 * 1.85, 336 - 322 * 1.85);
+  drawBrawl(ctx, s, 180, 322);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+};
+window.save = async (name) => fetch('/save/' + name, { method: 'POST', body: c.toDataURL('image/png') });
+paint();
+</script>
