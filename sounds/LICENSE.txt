@@ -1,0 +1,32 @@
+Sound used in Seed & Destroy (ZR-102)
+
+File: drop_004.ogg
+Pack: "Interface Sounds" (1.0) by Kenney (www.kenney.nl), created 11-02-2020
+Source: https://kenney.nl/assets/interface-sounds
+Downloaded: 15 November 2026. Only this file is used; it is unchanged.
+
+Licence: Creative Commons Zero, CC0 1.0 Universal
+http://creativecommons.org/publicdomain/zero/1.0/
+
+From the pack's License.txt: "This content is free to use in personal,
+educational and commercial projects. Support us by crediting Kenney or
+www.kenney.nl (this is not mandatory)".
+
+
+Underwater murmur, off by default (ZR-148)
+
+File: underwater.ogg (24 seconds, made to repeat without a seam)
+Mixed from two recordings, both downloaded on 26 December 2026:
+1. "Underwater or space engine rumble" by gmason: the ocean on a windy day
+   (underwater_or_space_engine_0.ogg)
+   https://opengameart.org/content/underwater-or-space-engine-rumble
+2. "Bubble sound effects" by bmaczero (bubbles-loop1-amp.wav, bubbles-loop2-amp.wav)
+   https://opengameart.org/content/bubble-sound-effects
+Changed: cut, filtered, mixed to mono and crossfaded into a loop.
+
+Licence of both: Creative Commons Zero, CC0 1.0 Universal
+http://creativecommons.org/publicdomain/zero/1.0/
+
+
+ios-assets/sounds/ holds the same two files as .wav, because older iPhones do
+not play .ogg. Same sources, same licence (CC0 1.0).
